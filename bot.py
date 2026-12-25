@@ -30,7 +30,7 @@ CATASTROPHES = [
     "🌊 BUYUK SUV TOSHQINI: Butun quruqlikni suv bosdi. Bunker suv ostida qolgan, 1 yildan keyin suv pasayadi.",
     "🤖 SUN'IY INTELLEKT ISYONI: Aqlli mashinalar insoniyatni ovlamoqda. 1 yil yashirinib yashash shart.",
     "☄️ METEORIT QULASHI: Osmonni qalin chang qopladi, quyosh nuri yo'q. O'simliklar o'smayapti (2 yil).",
-    "🌋 SUPER VULQONLAR OYG'ONISHI: Havo zaharli gaz va kul bilan to'lgan. Filtrsiz nafas olish o'limga olib keladi (1.5 yil).",
+    "🌋 SUPER VULQONLAR UYG'ONISHI: Havo zaharli gaz va kul bilan to'lgan. Filtrsiz nafas olish o'limga olib keladi (1.5 yil).",
     "👽 O'ZGA SAYYORAlIKLAR BOSQINI: Noma'lum kemalar barcha shaharlarni vayron qilmoqda. 1 yil yer ostida yashirinish shart.",
     "🦠 QADIMIY MUZLIK VIRUSI: Muzliklar erib, davosi yo'q xavfli infeksiya tarqaldi. Karantin muddati — 1 yil.",
     "☀️ QUYOSH BO'RONI: Kuchli radiatsiya barcha elektr tarmoqlarini kuydirdi va quyosh nuri terini kuydirmoqda (1 yil).",
@@ -212,30 +212,22 @@ def build_secret_card_text(player):
     rev = player["revealed"]
     def mark(k):
         return "✅" if k in rev else "🔒"
-    return (
-        "🤫 **SIZNING MAXFIY KARTALARINGIZ:**
-"
-        "*(✅ - ochilgan, 🔒 - yopiq)*
-
-"
-        f"{mark('prof')} **Kasb:** {c['prof']}
-"
-        f"{mark('health')} **Sog'liq:** {c['health']}
-"
-        f"{mark('age')} **Yosh/Jins:** {c['age']}
-"
-        f"{mark('hobby')} **Xobbi:** {c['hobby']}
-"
-        f"{mark('phobia')} **Fobiya:** {c['phobia']}
-"
-        f"{mark('luggage')} **Yukxalta:** {c['luggage']}
-
-"
-        f"{mark('special')} **Maxsus karta:** {c['special']}
-
-"
+    lines = [
+        "🤫 **SIZNING MAXFIY KARTALARINGIZ:**",
+        "*(✅ - ochilgan, 🔒 - yopiq)*",
+        "",
+        f"{mark('prof')} **Kasb:** {c['prof']}",
+        f"{mark('health')} **Sog'liq:** {c['health']}",
+        f"{mark('age')} **Yosh/Jins:** {c['age']}",
+        f"{mark('hobby')} **Xobbi:** {c['hobby']}",
+        f"{mark('phobia')} **Fobiya:** {c['phobia']}",
+        f"{mark('luggage')} **Yukxalta:** {c['luggage']}",
+        "",
+        f"{mark('special')} **Maxsus karta:** {c['special']}",
+        "",
         "👇 *Navbatingiz kelganda kerakli kartani ochish uchun tugmani bosing:*"
-    )
+    ]
+    return chr(10).join(lines)
 
 def build_secret_keyboard(player):
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -286,18 +278,16 @@ def deal_cards_to_room(code):
         }
 
     bunker_slots = max(1, n // 2)
-    intro_text = (
-        f"🚨 **O'YIN BOSHLANDI! (Xona: {code})**
-
-"
-        f"{room['catastrophe']}
-
-"
-        f"{room['bunker']}
-
-"
+    intro_lines = [
+        f"🚨 **O'YIN BOSHLANDI! (Xona: {code})**",
+        "",
+        room["catastrophe"],
+        "",
+        room["bunker"],
+        "",
         f"🏆 **Bunkerga joylar soni:** {n} kishidan faqat **{bunker_slots} kishi** kira oladi!"
-    )
+    ]
+    intro_text = chr(10).join(intro_lines)
 
     for pid in p_ids:
         is_h = (pid == room["host"])
@@ -328,14 +318,15 @@ def start_handler(message):
         else:
             del user_room[uid]
 
+    welcome_lines = [
+        "👋 **BUNKER o'yiniga xush kelibsiz!**",
+        "",
+        "• Bir kishi **'➕ Xona yaratish'** tugmasini bosib kod oladi.",
+        "• Qolganlar **'🔑 Xonaga qo'shilish'** orqali o'sha kodni kiritadi."
+    ]
     bot.send_message(
         uid,
-        "👋 **BUNKER o'yiniga xush kelibsiz!**
-
-"
-        "• Bir kishi **'➕ Xona yaratish'** tugmasini bosib kod oladi.
-"
-        "• Qolganlar **'🔑 Xonaga qo'shilish'** orqali o'sha kodni kiritadi.",
+        chr(10).join(welcome_lines),
         parse_mode="Markdown",
         reply_markup=main_keyboard(uid, False)
     )
@@ -346,8 +337,7 @@ def start_handler(message):
 def open_admin_panel(message):
     bot.send_message(
         ADMIN_ID,
-        "👑 **Admin paneliga xush kelibsiz!**
-Kerakli bo'limni tanlang:",
+        "👑 **Admin paneliga xush kelibsiz!**" + chr(10) + "Kerakli bo'limni tanlang:",
         parse_mode="Markdown",
         reply_markup=admin_keyboard()
     )
@@ -365,40 +355,32 @@ def back_to_main(message):
 @bot.message_handler(func=lambda m: m.text == "📊 Statistika" and m.from_user.id == ADMIN_ID)
 def admin_stats(message):
     total_players_in_rooms = sum(len(r["players"]) for r in rooms.values())
-    text = (
-        "📊 **BOT STATISTIKASI:**
-
-"
-        f"👤 **Jami foydalanuvchilar:** {len(all_users)} ta
-"
-        f"🏠 **Faol xonalar soni:** {len(rooms)} ta
-"
+    stat_lines = [
+        "📊 **BOT STATISTIKASI:**",
+        "",
+        f"👤 **Jami foydalanuvchilar:** {len(all_users)} ta",
+        f"🏠 **Faol xonalar soni:** {len(rooms)} ta",
         f"🎮 **Hozir o'ynayotganlar:** {total_players_in_rooms} kishi"
-    )
-    bot.send_message(ADMIN_ID, text, parse_mode="Markdown")
+    ]
+    bot.send_message(ADMIN_ID, chr(10).join(stat_lines), parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text == "🏠 Faol xonalar" and m.from_user.id == ADMIN_ID)
 def admin_rooms(message):
     if not rooms:
         bot.send_message(ADMIN_ID, "Hozircha faol xonalar yo'q.")
         return
-    lines = ["🏠 **FAOL XONALAR RO'YXATI:**
-"]
+    lines = ["🏠 **FAOL XONALAR RO'YXATI:**"]
     for code, r in rooms.items():
         status = "🟢 O'yin ketmoqda" if r["started"] else "🟡 Kutilmoqda"
         p_names = ", ".join([p["name"] for p in r["players"].values()])
-        lines.append(f"🔑 **Xona {code}** ({status})
-👥 O'yinchilar ({len(r['players'])}): {p_names}")
-    bot.send_message(ADMIN_ID, "
-
-".join(lines), parse_mode="Markdown")
+        lines.append(f"🔑 **Xona {code}** ({status})" + chr(10) + f"👥 O'yinchilar ({len(r['players'])}): {p_names}")
+    bot.send_message(ADMIN_ID, (chr(10) * 2).join(lines), parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text == "📢 Hammaga xabar yuborish" and m.from_user.id == ADMIN_ID)
 def admin_broadcast_prompt(message):
     msg = bot.send_message(
         ADMIN_ID,
-        "✍️ Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing:
-*(Bekor qilish uchun 'bekor' deb yozing)*",
+        "✍️ Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing:" + chr(10) + "*(Bekor qilish uchun 'bekor' deb yozing)*",
         parse_mode="Markdown"
     )
     bot.register_next_step_handler(msg, process_admin_broadcast)
@@ -414,9 +396,7 @@ def process_admin_broadcast(message):
     sent = 0
     for uid in list(all_users):
         try:
-            bot.send_message(uid, f"📢 **ADMIN XABARI:**
-
-{text}", parse_mode="Markdown")
+            bot.send_message(uid, "📢 **ADMIN XABARI:**" + chr(10) * 2 + text, parse_mode="Markdown")
             sent += 1
         except Exception:
             pass
@@ -449,17 +429,17 @@ def create_room(message):
     }
     user_room[uid] = code
 
+    room_lines = [
+        "✅ **Xona yaratildi!**",
+        "",
+        f"🔑 Xona kodi: `{code}`",
+        "*(Ushbu kodni do'stlaringizga ayting, ular botga kirib qo'shilishsin)*",
+        "",
+        "Hamma qo'shilgach **'🚀 O'yinni boshlash'** tugmasini bosing."
+    ]
     bot.send_message(
         uid,
-        f"✅ **Xona yaratildi!**
-
-"
-        f"🔑 Xona kodi: `{code}`
-"
-        f"*(Ushbu kodni do'stlaringizga ayting, ular botga kirib qo'shilishsin)*
-
-"
-        f"Hamma qo'shilgach **'🚀 O'yinni boshlash'** tugmasini bosing.",
+        chr(10).join(room_lines),
         parse_mode="Markdown",
         reply_markup=main_keyboard(uid, True, is_host=True, started=False)
     )
@@ -494,8 +474,7 @@ def process_join_code(message):
     count = len(rooms[code]["players"])
     bot.send_message(
         uid,
-        f"✅ **{code}**-xonaga muvaffaqiyatli qo'shildingiz!
-Boshlovchi o'yinni boshlashini kuting.",
+        f"✅ **{code}**-xonaga muvaffaqiyatli qo'shildingiz!" + chr(10) + "Boshlovchi o'yinni boshlashini kuting.",
         parse_mode="Markdown",
         reply_markup=main_keyboard(uid, True, is_host=False, started=False)
     )
@@ -508,11 +487,8 @@ def list_players(message):
     if not code or code not in rooms:
         return
     players = rooms[code]["players"]
-    names = "
-".join([f"• {p['name']}" for p in players.values()])
-    bot.send_message(uid, f"👥 **Xonadagi o'yinchilar ({len(players)} kishi):**
-
-{names}", parse_mode="Markdown")
+    names = chr(10).join([f"• {p['name']}" for p in players.values()])
+    bot.send_message(uid, f"👥 **Xonadagi o'yinchilar ({len(players)} kishi):**" + chr(10) * 2 + names, parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text in ["🚀 O'yinni boshlash", "🔄 Yangi raund (Qayta tarqatish)"])
 def start_or_restart_game(message):
@@ -550,19 +526,14 @@ def show_revealed_cards(message):
     if not code or code not in rooms or not rooms[code]["started"]:
         return
     room = rooms[code]
-    lines = ["📋 **BARCHA OCHILGAN KARTALAR:**
-"]
+    lines = ["📋 **BARCHA OCHILGAN KARTALAR:**"]
     for p in room["players"].values():
         rev_list = [f"• {CARD_NAMES[k]}: {p['cards'][k]}" for k in CARD_NAMES if k in p["revealed"]]
         if rev_list:
-            lines.append(f"👤 **{p['name']}:**
-" + "
-".join(rev_list))
+            lines.append(f"👤 **{p['name']}:**" + chr(10) + chr(10).join(rev_list))
         else:
             lines.append(f"👤 **{p['name']}:** *hali karta ochmagan*")
-    bot.send_message(uid, "
-
-".join(lines), parse_mode="Markdown")
+    bot.send_message(uid, (chr(10) * 2).join(lines), parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text in ["🚪 Xonadan chiqish", "🚪 O'yindan chiqish"])
 def leave_room(message):
@@ -609,8 +580,7 @@ def reveal_card_cb(call):
         parse_mode="Markdown",
         reply_markup=build_secret_keyboard(player)
     )
-    broadcast(code, f"🔓 **{player['name']}** o'z kartasini ochdi:
-**{card_title}:** {card_val}")
+    broadcast(code, f"🔓 **{player['name']}** o'z kartasini ochdi:" + chr(10) + f"**{card_title}:** {card_val}")
 
 if __name__ == "__main__":
     if not TOKEN:
