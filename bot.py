@@ -6,6 +6,8 @@ import telebot
 from telebot import types
 
 TOKEN = os.environ.get("BOT_TOKEN")
+ADMIN_ID = 6643384657
+
 bot = telebot.TeleBot(TOKEN)
 
 # Render Web Service uchun veb-server
@@ -19,9 +21,7 @@ def run_web():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
 
-# ==========================================
-# O'YIN MA'LUMOTLARI (BARCHASI SHU YERDA)
-# ==========================================
+# ================= KENGAYTIRILGAN O'YIN BAZASI =================
 
 CATASTROPHES = [
     "🧟‍♂️ ZOMBI APOKALIPSISI: Noma'lum virus odamlarni zombiga aylantirmoqda. Tashqariga 1 yil chiqib bo'lmaydi.",
@@ -29,7 +29,13 @@ CATASTROPHES = [
     "🥶 ABADIY QISH: Harorat -65°C gacha tushib ketdi. Muzlik davri boshlandi, 1.5 yil chidash kerak.",
     "🌊 BUYUK SUV TOSHQINI: Butun quruqlikni suv bosdi. Bunker suv ostida qolgan, 1 yildan keyin suv pasayadi.",
     "🤖 SUN'IY INTELLEKT ISYONI: Aqlli mashinalar insoniyatni ovlamoqda. 1 yil yashirinib yashash shart.",
-    "☄️ METEORIT QULASHI: Osmonni qalin chang qopladi, quyosh nuri yo'q. O'simliklar o'smayapti (2 yil)."
+    "☄️ METEORIT QULASHI: Osmonni qalin chang qopladi, quyosh nuri yo'q. O'simliklar o'smayapti (2 yil).",
+    "🌋 SUPER VULQONLAR OYG'ONISHI: Havo zaharli gaz va kul bilan to'lgan. Filtrsiz nafas olish o'limga olib keladi (1.5 yil).",
+    "👽 O'ZGA SAYYORAlIKLAR BOSQINI: Noma'lum kemalar barcha shaharlarni vayron qilmoqda. 1 yil yer ostida yashirinish shart.",
+    "🦠 QADIMIY MUZLIK VIRUSI: Muzliklar erib, davosi yo'q xavfli infeksiya tarqaldi. Karantin muddati — 1 yil.",
+    "☀️ QUYOSH BO'RONI: Kuchli radiatsiya barcha elektr tarmoqlarini kuydirdi va quyosh nuri terini kuydirmoqda (1 yil).",
+    "🦗 MUTANT HASHAROTLAR BOSQINI: Ulkan va zaharli hasharotlar barcha ekinlar va tirik jonlarni yeb bitirmoqda (1.5 yil).",
+    "🌪️ TINIMSIZ BO'RONLAR DAVRI: Tashqarida soatiga 250 km tezlikdagi dovul va kislotali yomg'irlar yog'moqda (1 yil)."
 ]
 
 BUNKER_INFO = [
@@ -37,7 +43,14 @@ BUNKER_INFO = [
     "🏠 Bunker juda keng, issiqxona (teplitsa) bor, lekin tibbiy dorilar umuman yo'q.",
     "🏠 Bunkerda qurol-yarog' ombori va generator bor, biroq havo almashtirish tizimi tez-tez o'chib qoladi.",
     "🏠 Bunker eski, devorlaridan suv sizib kiradi, lekin ichida mukammal jarrohlik xonasi bor.",
-    "🏠 Bunker zamonaviy, hamma sharoit bor, lekin elektr energiyasi faqat qo'l generatori orqali olinadi."
+    "🏠 Bunker zamonaviy, hamma sharoit bor, lekin elektr energiyasi faqat qo'l generatori orqali olinadi.",
+    "🏠 Bunkerda ulkan kutubxona va ustaxona bor, lekin oziq-ovqat zaxirasi faqat yarim yilga yetadi.",
+    "🏠 Bunker yerning juda chuqur qismida joylashgan, juda issiq, lekin qurol-yarog' va himoya vositalari yo'q.",
+    "🏠 Bunkerda baliq yetishtirish hovuzi va quyosh batareyalari bor, lekin eshik qulfi buzilgan (ichkaridan ta'mirlash kerak).",
+    "🏠 Bunker sobiq harbiy baza: o'q-dori va konserva ko'p, lekin chiroqlar ishlamaydi (doimiy qorong'ulik).",
+    "🏠 Bunkerda 5 yillik toza suv va dori-darmon bor, lekin isitish tizimi ishlamaydi (ichkari juda sovuq).",
+    "🏠 Bunker kichik va tor, lekin tashqari bilan aloqa qiluvchi kuchli radiostansiya va kompyuterlar bor.",
+    "🏠 Bunkerda barcha qulayliklar bor, lekin omborda kalamushlar ko'payib ketgan, ovqatni asrash qiyin."
 ]
 
 PROFESSIONS = [
@@ -46,7 +59,13 @@ PROFESSIONS = [
     "TikToker (1 mln obunachisi bor)", "Kimyogar", "Psixolog",
     "O't o'chiruvchi", "Fermer (dehqon)", "Payvandchi (svarkachi)",
     "Dasturchi", "Oshpaz", "Sartarosh", "Siyosatchi (deputat)",
-    "Biolog-olim", "Mexanik (avtousta)", "Musiqachi"
+    "Biolog-olim", "Mexanik (avtousta)", "Musiqachi",
+    "Stomatolog (tish shifokori)", "Santexnik", "Novvoy",
+    "Geolog (yer osti mutaxassisi)", "Hamshira", "Qassob",
+    "Buxgalter", "Sport murabbiyi (fitnes)", "Ovchi-o'rmonchi",
+    "Duradgor (mebel ustasi)", "Farmatsevt (dorishunos)", "Sudya",
+    "To'y boshlovchisi (tamada)", "Astronom", "Harbiy uchuvchi",
+    "Ekolog", "Tikuvchi-dizayner", "Qo'riqchi (oxrana)"
 ]
 
 HEALTH = [
@@ -54,14 +73,30 @@ HEALTH = [
     "Yuragi zaif (asabiylashish mumkin emas)", "Allergiya (chang va hayvonlarga)",
     "Bepusht (farzand ko'ra olmaydi)", "Oshqozon yarasi (parhez kerak)",
     "Immuniteti juda kuchli", "Oyog'i singan (gipsda)", "Qandli diabet",
-    "Uyqusizlik (insomniya)", "Sog'lom, lekin tez shamollaydi"
+    "Uyqusizlik (insomniya)", "Sog'lom, lekin tez shamollaydi",
+    "Gipertoniya (qon bosimi tez ko'tariladi)", "Karlik (bir qulog'i eshitmaydi)",
+    "Bel churrasi (grija — og'ir ko'tarish mumkin emas)", "Zaharlanishga qarshi kuchli immunitet",
+    "Kamqonlik (tez charchab qoladi)", "Qo'li singan (bir qo'li ishlamaydi)",
+    "A'lo darajadagi ko'rish va eshitish qobiliyati", "Tishlari og'riydi (davolash kerak)",
+    "Migren (tez-tez boshi qattiq og'riydi)", "Juda baquvvat va chidamli tana",
+    "Yengil shamollash (yo'tali bor)", "Panik ataka (qo'rqqanda qotib qoladi)",
+    "Rang ajrata olmaydi (daltonik)", "Sog'lom, lekin juda kam ovqat yeydi",
+    "Buyrak og'rig'i (sovuqda yurish mumkin emas)", "O'tmishdagi jarohat sabab oqsoqlanib yuradi",
+    "Gastrit (achchiq va quruq ovqat yeya olmaydi)", "Asab tizimi juda mustahkam"
 ]
 
 HOBBIES = [
     "Ovchilik va merganlik", "Birinchi tibbiy yordam ko'rsatish", "Gitara chalish va qo'shiq aytish",
     "Shaxmat o'ynash", "Qo'l jangi (karate)", "O'simliklar yetishtirish",
     "Buzilgan texnikalarni tuzatish", "Pazandachilik", "Tikuvchilik",
-    "Hech qanday xobbisi yo'q", "Baliq ovlash", "Kitob o'qish (ensiklopediyalar)"
+    "Hech qanday xobbisi yo'q", "Baliq ovlash", "Kitob o'qish (ensiklopediyalar)",
+    "Boks va og'ir atletika", "Qulflarni kalitsiz ochish", "Dorivor o'tlarni bilish",
+    "Rasm chizish", "Yoga va meditatsiya", "Kompyuter o'yinlari",
+    "Zamburug'larni ajratish (zaharli va yeyishli)", "Radio va ratsiya yig'ish",
+    "Kulolchilik (idish yasash)", "Asalarichilik", "Latifa va hikoyalar aytish",
+    "Yugurish (marafonchi)", "Kimyoviy tajribalar o'tkazish", "Kartada fokus ko'rsatish",
+    "Qilichbozlik va pichoq uloqtirish", "Munajjimlik (yulduzlarga qarab yo'l topish)",
+    "Uyda pishloq va yogurt tayyorlash", "Duradgorlik (yog'ochdan narsa yasash)"
 ]
 
 PHOBIAS = [
@@ -69,7 +104,17 @@ PHOBIAS = [
     "Gemofobiya (qondan qo'rqadi)", "Araxnofobiya (o'rgimchaklardan qo'rqadi)",
     "Akvafobiya (suvdan qo'rqadi)", "Fobiyasi yo'q (hech narsadan qo'rqmaydi)",
     "Odamlar ko'p joydan qo'rqadi", "Balandlikdan qo'rqadi",
-    "Mikroblardan qo'rqadi (mizofobiya)", "Yolg'izlikdan qo'rqadi"
+    "Mikroblardan qo'rqadi (mizofobiya)", "Yolg'izlikdan qo'rqadi",
+    "Pirofobiya (olovdan qattiq qo'rqadi)", "Kalamush va sichqonlardan qo'rqadi",
+    "Baland ovoz va portlashlardan qo'rqadi", "Ukol va tibbiy asboblardan qo'rqadi",
+    "Begona ovqatdan zaharlanishdan qo'rqadi", "O'lim haqida gapirishdan vahimaga tushadi",
+    "Hasharotlardan qo'rqadi (entomofobiya)", "Qaror qabul qilishdan qo'rqadi",
+    "Texnika va elektr tokidan qo'rqadi", "Uxlashdan qo'rqadi (tushida o'lib qolishdan)",
+    "Soyalardan qo'rqadi", "O'tkir tig'li narsalardan (pichoq, qaychi) qo'rqadi",
+    "Chang va ifloslikdan qo'rqadi", "Fobiyasi yo'q (temir asabli)",
+    "Shovqindan asabi buziladi", "Yopiq eshiklardan vahimaga tushadi",
+    "Sovuqdan qattiq qo'rqadi (kriofobiya)", "Begona odamlarga ishonishdan qo'rqadi",
+    "Hech narsadan qo'rqmaydi (mutlaqo qo'rqmas)", "Zulmat va sukunatdan qo'rqadi"
 ]
 
 LUGGAGE = [
@@ -77,7 +122,14 @@ LUGGAGE = [
     "Sabzavot urug'lari to'plami", "Payvandlash apparati (svarka)", "1 blok Rolton va konservalar",
     "To'pponcha (6 ta o'qi bilan)", "Fonarik va 10 ta batareyka", "Gitara",
     "3 litrli bankada tuzlangan bodring", "Usta asboblari jamlanmasi (otvyortka, bolg'a)",
-    "Ratsiya (2 dona)", "Filtr-ko'za (suv tozalagich)"
+    "Ratsiya (2 dona)", "Filtr-ko'za (suv tozalagich)",
+    "Tibbiy ensiklopediya kitobi", "Issiq adyol va qishki kiyimlar", "Quyosh batareyali zaryadlovchi",
+    "5 kg guruch va 3 litr yog'", "Protivogaz (2 dona)", "O't o'chirgich (ognetushitel)",
+    "Shaxmat va o'yin kartalari", "Ko'zoynak va linzalar to'plami", "10 litr benzin",
+    "Zaharli gazlarni aniqlovchi datchik", "Arqon (30 metr) va karabin", "5 kg asal va yong'oq",
+    "Tikuv mashinasi (qo'lda ishlaydigan)", "Antibiotiklar va og'riq qoldiruvchi dorilar",
+    "Kichik ko'chma pechka", "Durbin (binokl) va kompas", "1 quti gugurt va 5 ta zajigalka",
+    "Qarmoq va baliq ovlash to'ri", "Toza spirt (5 litr — dezinfeksiya uchun)"
 ]
 
 SPECIAL_CARDS = [
@@ -88,15 +140,22 @@ SPECIAL_CARDS = [
     "🎲 TOZALANISH: O'zingizning Fobiya kartangizni bekor qiling (fobiyangiz yo'q deb hisoblanadi).",
     "🚫 OVOZNI OLIB QO'YISH: Istalgan 1 ta o'yinchini bu raundda ovoz berish huquqidan mahrum qiling.",
     "💊 DAVOLANISH: O'zingizning kasalligingizni bekor qiling (mutlaqo sog'lomsiz).",
-    "🎁 TORTIB OLISH: Istalgan o'yinchining Yukxaltasidagi buyumni o'zingizga olib qo'ying."
+    "🎁 TORTIB OLISH: Istalgan o'yinchining Yukxaltasidagi buyumni o'zingizga olib qo'ying.",
+    "🔁 YUKXALTA ALMASHISH: Istalgan o'yinchining Yukxaltasini o'zingizniki bilan almashtiring.",
+    "📢 MAJBURIY OCHISH: Tanlangan o'yinchi o'zining Kasb kartasini darhol ochishi shart.",
+    "⚖️ IKKI BAROBAR OVOZ: Bu raundda sizning ovozingiz 2 ta ovoz sifatida hisoblanadi.",
+    "🩺 DO'STNI DAVOLASH: Tanlangan 1 ta o'yinchining kasalligini bekor qiling (u sog'lom bo'ladi).",
+    "🧳 QO'SHIMCHA YUK: Sizga tasodifiy yana bitta foydali buyum berildi deb hisoblanadi (o'zingiz o'ylab toping).",
+    "🔄 SOG'LIQ ALMASHISH: Istalgan o'yinchining Sog'liq kartasini o'zingizniki bilan almashtiring.",
+    "🛡️ DO'STGA HIMOYA: Tanlangan 1 ta boshqa o'yinchiga bu raundda immunitet bering.",
+    "👁️ SIRLI KO'RISH: Istalgan 1 ta o'yinchining yopiq turgan 1 ta kartasini faqat o'zingiz ko'rishingiz mumkin."
 ]
 
-# ==========================================
-# BOT LOGIKASI VA BUYRUQLARI
-# ==========================================
+# ================= BOT LOGIKASI =================
 
-rooms = {}       # code: room_dict
-user_room = {}   # user_id: code
+rooms = {}          # code: room_dict
+user_room = {}      # user_id: code
+all_users = set()   # barcha botga kirgan foydalanuvchilar ID si
 
 CARD_NAMES = {
     "prof": "💼 Kasb",
@@ -108,7 +167,7 @@ CARD_NAMES = {
     "special": "⚡ Maxsus karta"
 }
 
-def main_keyboard(in_room=False, is_host=False, started=False):
+def main_keyboard(uid, in_room=False, is_host=False, started=False):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     if not in_room:
         kb.add("➕ Xona yaratish (Boshlovchi)", "🔑 Xonaga qo'shilish")
@@ -122,6 +181,15 @@ def main_keyboard(in_room=False, is_host=False, started=False):
             if is_host:
                 kb.add("🔄 Yangi raund (Qayta tarqatish)")
             kb.add("🚪 O'yindan chiqish")
+    if uid == ADMIN_ID:
+        kb.add("👑 Admin panel")
+    return kb
+
+def admin_keyboard():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add("📊 Statistika", "🏠 Faol xonalar")
+    kb.add("📢 Hammaga xabar yuborish")
+    kb.add("🔙 Asosiy menyu")
     return kb
 
 def generate_room_code():
@@ -145,15 +213,27 @@ def build_secret_card_text(player):
     def mark(k):
         return "✅" if k in rev else "🔒"
     return (
-        "🤫 **SIZNING MAXFIY KARTALARINGIZ:**\n"
-        "*(✅ - ochilgan, 🔒 - yopiq)*\n\n"
-        f"{mark('prof')} **Kasb:** {c['prof']}\n"
-        f"{mark('health')} **Sog'liq:** {c['health']}\n"
-        f"{mark('age')} **Yosh/Jins:** {c['age']}\n"
-        f"{mark('hobby')} **Xobbi:** {c['hobby']}\n"
-        f"{mark('phobia')} **Fobiya:** {c['phobia']}\n"
-        f"{mark('luggage')} **Yukxalta:** {c['luggage']}\n\n"
-        f"{mark('special')} **Maxsus karta:** {c['special']}\n\n"
+        "🤫 **SIZNING MAXFIY KARTALARINGIZ:**
+"
+        "*(✅ - ochilgan, 🔒 - yopiq)*
+
+"
+        f"{mark('prof')} **Kasb:** {c['prof']}
+"
+        f"{mark('health')} **Sog'liq:** {c['health']}
+"
+        f"{mark('age')} **Yosh/Jins:** {c['age']}
+"
+        f"{mark('hobby')} **Xobbi:** {c['hobby']}
+"
+        f"{mark('phobia')} **Fobiya:** {c['phobia']}
+"
+        f"{mark('luggage')} **Yukxalta:** {c['luggage']}
+
+"
+        f"{mark('special')} **Maxsus karta:** {c['special']}
+
+"
         "👇 *Navbatingiz kelganda kerakli kartani ochish uchun tugmani bosing:*"
     )
 
@@ -207,15 +287,21 @@ def deal_cards_to_room(code):
 
     bunker_slots = max(1, n // 2)
     intro_text = (
-        f"🚨 **O'YIN BOSHLANDI! (Xona: {code})**\n\n"
-        f"{room['catastrophe']}\n\n"
-        f"{room['bunker']}\n\n"
+        f"🚨 **O'YIN BOSHLANDI! (Xona: {code})**
+
+"
+        f"{room['catastrophe']}
+
+"
+        f"{room['bunker']}
+
+"
         f"🏆 **Bunkerga joylar soni:** {n} kishidan faqat **{bunker_slots} kishi** kira oladi!"
     )
 
     for pid in p_ids:
         is_h = (pid == room["host"])
-        bot.send_message(pid, intro_text, parse_mode="Markdown", reply_markup=main_keyboard(True, is_h, True))
+        bot.send_message(pid, intro_text, parse_mode="Markdown", reply_markup=main_keyboard(pid, True, is_h, True))
         p_obj = room["players"][pid]
         bot.send_message(
             pid,
@@ -227,6 +313,7 @@ def deal_cards_to_room(code):
 @bot.message_handler(commands=['start'])
 def start_handler(message):
     uid = message.from_user.id
+    all_users.add(uid)
     if uid in user_room:
         code = user_room[uid]
         if code in rooms:
@@ -235,7 +322,7 @@ def start_handler(message):
                 uid,
                 f"Siz **{code}**-xonadasiz.",
                 parse_mode="Markdown",
-                reply_markup=main_keyboard(True, r["host"] == uid, r["started"])
+                reply_markup=main_keyboard(uid, True, r["host"] == uid, r["started"])
             )
             return
         else:
@@ -243,16 +330,105 @@ def start_handler(message):
 
     bot.send_message(
         uid,
-        "👋 **BUNKER o'yiniga xush kelibsiz!**\n\n"
-        "• Bir kishi **'➕ Xona yaratish'** tugmasini bosib kod oladi.\n"
+        "👋 **BUNKER o'yiniga xush kelibsiz!**
+
+"
+        "• Bir kishi **'➕ Xona yaratish'** tugmasini bosib kod oladi.
+"
         "• Qolganlar **'🔑 Xonaga qo'shilish'** orqali o'sha kodni kiritadi.",
         parse_mode="Markdown",
-        reply_markup=main_keyboard(False)
+        reply_markup=main_keyboard(uid, False)
     )
+
+# ================= ADMIN PANEL HANDLERLARI =================
+
+@bot.message_handler(func=lambda m: m.text == "👑 Admin panel" and m.from_user.id == ADMIN_ID)
+def open_admin_panel(message):
+    bot.send_message(
+        ADMIN_ID,
+        "👑 **Admin paneliga xush kelibsiz!**
+Kerakli bo'limni tanlang:",
+        parse_mode="Markdown",
+        reply_markup=admin_keyboard()
+    )
+
+@bot.message_handler(func=lambda m: m.text == "🔙 Asosiy menyu" and m.from_user.id == ADMIN_ID)
+def back_to_main(message):
+    uid = message.from_user.id
+    if uid in user_room and user_room[uid] in rooms:
+        code = user_room[uid]
+        r = rooms[code]
+        bot.send_message(uid, "Asosiy menyu:", reply_markup=main_keyboard(uid, True, r["host"] == uid, r["started"]))
+    else:
+        bot.send_message(uid, "Asosiy menyu:", reply_markup=main_keyboard(uid, False))
+
+@bot.message_handler(func=lambda m: m.text == "📊 Statistika" and m.from_user.id == ADMIN_ID)
+def admin_stats(message):
+    total_players_in_rooms = sum(len(r["players"]) for r in rooms.values())
+    text = (
+        "📊 **BOT STATISTIKASI:**
+
+"
+        f"👤 **Jami foydalanuvchilar:** {len(all_users)} ta
+"
+        f"🏠 **Faol xonalar soni:** {len(rooms)} ta
+"
+        f"🎮 **Hozir o'ynayotganlar:** {total_players_in_rooms} kishi"
+    )
+    bot.send_message(ADMIN_ID, text, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text == "🏠 Faol xonalar" and m.from_user.id == ADMIN_ID)
+def admin_rooms(message):
+    if not rooms:
+        bot.send_message(ADMIN_ID, "Hozircha faol xonalar yo'q.")
+        return
+    lines = ["🏠 **FAOL XONALAR RO'YXATI:**
+"]
+    for code, r in rooms.items():
+        status = "🟢 O'yin ketmoqda" if r["started"] else "🟡 Kutilmoqda"
+        p_names = ", ".join([p["name"] for p in r["players"].values()])
+        lines.append(f"🔑 **Xona {code}** ({status})
+👥 O'yinchilar ({len(r['players'])}): {p_names}")
+    bot.send_message(ADMIN_ID, "
+
+".join(lines), parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text == "📢 Hammaga xabar yuborish" and m.from_user.id == ADMIN_ID)
+def admin_broadcast_prompt(message):
+    msg = bot.send_message(
+        ADMIN_ID,
+        "✍️ Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing:
+*(Bekor qilish uchun 'bekor' deb yozing)*",
+        parse_mode="Markdown"
+    )
+    bot.register_next_step_handler(msg, process_admin_broadcast)
+
+def process_admin_broadcast(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    text = (message.text or "").strip()
+    if text.lower() == "bekor" or not text:
+        bot.send_message(ADMIN_ID, "❌ Xabar yuborish bekor qilindi.", reply_markup=admin_keyboard())
+        return
+
+    sent = 0
+    for uid in list(all_users):
+        try:
+            bot.send_message(uid, f"📢 **ADMIN XABARI:**
+
+{text}", parse_mode="Markdown")
+            sent += 1
+        except Exception:
+            pass
+
+    bot.send_message(ADMIN_ID, f"✅ Xabar **{sent}** ta foydalanuvchiga muvaffaqiyatli yuborildi!", parse_mode="Markdown", reply_markup=admin_keyboard())
+
+# ================= O'YIN HANDLERLARI =================
 
 @bot.message_handler(func=lambda m: m.text == "➕ Xona yaratish (Boshlovchi)")
 def create_room(message):
     uid = message.from_user.id
+    all_users.add(uid)
     if uid in user_room:
         bot.send_message(uid, "Avval joriy xonadan chiqing!")
         return
@@ -275,17 +451,23 @@ def create_room(message):
 
     bot.send_message(
         uid,
-        f"✅ **Xona yaratildi!**\n\n"
-        f"🔑 Xona kodi: `{code}`\n"
-        f"*(Ushbu kodni do'stlaringizga ayting, ular botga kirib qo'shilishsin)*\n\n"
+        f"✅ **Xona yaratildi!**
+
+"
+        f"🔑 Xona kodi: `{code}`
+"
+        f"*(Ushbu kodni do'stlaringizga ayting, ular botga kirib qo'shilishsin)*
+
+"
         f"Hamma qo'shilgach **'🚀 O'yinni boshlash'** tugmasini bosing.",
         parse_mode="Markdown",
-        reply_markup=main_keyboard(True, is_host=True, started=False)
+        reply_markup=main_keyboard(uid, True, is_host=True, started=False)
     )
 
 @bot.message_handler(func=lambda m: m.text == "🔑 Xonaga qo'shilish")
 def join_prompt(message):
     uid = message.from_user.id
+    all_users.add(uid)
     if uid in user_room:
         bot.send_message(uid, "Siz allaqachon xonadasiz!")
         return
@@ -296,10 +478,10 @@ def process_join_code(message):
     uid = message.from_user.id
     code = (message.text or "").strip()
     if code not in rooms:
-        bot.send_message(uid, "❌ Bunday xona topilmadi. Kodni tekshirib qayta urining.", reply_markup=main_keyboard(False))
+        bot.send_message(uid, "❌ Bunday xona topilmadi. Kodni tekshirib qayta urining.", reply_markup=main_keyboard(uid, False))
         return
     if rooms[code]["started"]:
-        bot.send_message(uid, "⚠️ Bu xonada o'yin allaqachon boshlangan!", reply_markup=main_keyboard(False))
+        bot.send_message(uid, "⚠️ Bu xonada o'yin allaqachon boshlangan!", reply_markup=main_keyboard(uid, False))
         return
 
     rooms[code]["players"][uid] = {
@@ -312,9 +494,10 @@ def process_join_code(message):
     count = len(rooms[code]["players"])
     bot.send_message(
         uid,
-        f"✅ **{code}**-xonaga muvaffaqiyatli qo'shildingiz!\nBoshlovchi o'yinni boshlashini kuting.",
+        f"✅ **{code}**-xonaga muvaffaqiyatli qo'shildingiz!
+Boshlovchi o'yinni boshlashini kuting.",
         parse_mode="Markdown",
-        reply_markup=main_keyboard(True, is_host=False, started=False)
+        reply_markup=main_keyboard(uid, True, is_host=False, started=False)
     )
     broadcast(code, f"👤 **{message.from_user.first_name}** xonaga qo'shildi! (Jami: {count} kishi)")
 
@@ -325,8 +508,11 @@ def list_players(message):
     if not code or code not in rooms:
         return
     players = rooms[code]["players"]
-    names = "\n".join([f"• {p['name']}" for p in players.values()])
-    bot.send_message(uid, f"👥 **Xonadagi o'yinchilar ({len(players)} kishi):**\n\n{names}", parse_mode="Markdown")
+    names = "
+".join([f"• {p['name']}" for p in players.values()])
+    bot.send_message(uid, f"👥 **Xonadagi o'yinchilar ({len(players)} kishi):**
+
+{names}", parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text in ["🚀 O'yinni boshlash", "🔄 Yangi raund (Qayta tarqatish)"])
 def start_or_restart_game(message):
@@ -364,14 +550,19 @@ def show_revealed_cards(message):
     if not code or code not in rooms or not rooms[code]["started"]:
         return
     room = rooms[code]
-    lines = ["📋 **BARCHA OCHILGAN KARTALAR:**\n"]
+    lines = ["📋 **BARCHA OCHILGAN KARTALAR:**
+"]
     for p in room["players"].values():
         rev_list = [f"• {CARD_NAMES[k]}: {p['cards'][k]}" for k in CARD_NAMES if k in p["revealed"]]
         if rev_list:
-            lines.append(f"👤 **{p['name']}:**\n" + "\n".join(rev_list))
+            lines.append(f"👤 **{p['name']}:**
+" + "
+".join(rev_list))
         else:
             lines.append(f"👤 **{p['name']}:** *hali karta ochmagan*")
-    bot.send_message(uid, "\n\n".join(lines), parse_mode="Markdown")
+    bot.send_message(uid, "
+
+".join(lines), parse_mode="Markdown")
 
 @bot.message_handler(func=lambda m: m.text in ["🚪 Xonadan chiqish", "🚪 O'yindan chiqish"])
 def leave_room(message):
@@ -386,7 +577,7 @@ def leave_room(message):
                 new_host = next(iter(rooms[code]["players"]))
                 rooms[code]["host"] = new_host
             broadcast(code, f"🚪 **{name}** xonadan chiqdi.")
-    bot.send_message(uid, "Siz xonadan chiqdingiz.", reply_markup=main_keyboard(False))
+    bot.send_message(uid, "Siz xonadan chiqdingiz.", reply_markup=main_keyboard(uid, False))
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("rev_"))
 def reveal_card_cb(call):
@@ -418,7 +609,8 @@ def reveal_card_cb(call):
         parse_mode="Markdown",
         reply_markup=build_secret_keyboard(player)
     )
-    broadcast(code, f"🔓 **{player['name']}** o'z kartasini ochdi:\n**{card_title}:** {card_val}")
+    broadcast(code, f"🔓 **{player['name']}** o'z kartasini ochdi:
+**{card_title}:** {card_val}")
 
 if __name__ == "__main__":
     if not TOKEN:
