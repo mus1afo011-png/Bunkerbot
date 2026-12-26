@@ -66,6 +66,8 @@ SETTINGS = {
     "referral": True,       # Referal (2 va 5 talik)
     "wheel": True,          # Omad barabani
     "reroll": True,         # Kartani almashtirish
+    "protection": True,     # Himoya kartasi
+    "mystery_box": True,    # Sirli quti
     "antimat": True,        # Kuchaytirilgan avto-antimat va blok
     "force_sub": False,     # Majburiy obuna
     "maintenance": False    # Texnik ishlar rejimi
@@ -124,6 +126,8 @@ def _apply_state(data):
     USERS.update(data.get("USERS", {}))
     BANNED_USERS.update(data.get("BANNED_USERS", set()))
     SETTINGS.update(data.get("SETTINGS", {}))
+    SETTINGS.setdefault("protection", True)
+    SETTINGS.setdefault("mystery_box", True)
     REQUIRED_CHANNEL = data.get("REQUIRED_CHANNEL", "")
     SPECTATOR_ROOM.update(data.get("SPECTATOR_ROOM", {}))
     ANTIMAT_HISTORY.extend(data.get("ANTIMAT_HISTORY", []))
@@ -146,6 +150,7 @@ def _apply_state(data):
         room.setdefault("history", [])
         room.setdefault("room_settings", {})
     for uid, user in USERS.items():
+        user["name"] = display_player_name(uid, user.get("name", "O'yinchi"))
         user.setdefault("coins", 0)
         user.setdefault("protection", 0)
         user.setdefault("mystery_boxes", 0)
@@ -233,8 +238,14 @@ def has_unlimited(uid, feature):
     return feature in user.get("unlimited_features", set())
 
 def display_player_name(uid, name):
+    """O'yinchi ismini unvondan alohida saqlaydi; GENERAL belgisi teg sifatida ko'rsatiladi."""
     clean = str(name or "O'yinchi")
-    return f"👑 GENERAL · {clean}" if is_general(uid) else clean
+    clean = clean.replace("👑 GENERAL · ", "", 1)
+    return clean
+
+def player_name_html(uid, name):
+    clean = html.escape(display_player_name(uid, name))
+    return f"<b>{clean}</b> <code>👑 GENERAL</code>" if is_general(uid) else clean
 
 def archive_room(code, room, reason="closed"):
     ROOM_HISTORY.append({
@@ -347,7 +358,9 @@ RANKS = [
     (140, "👑 Armiya generali")
 ]
 
-def get_rank(wins):
+def get_rank(wins, uid=None):
+    if uid is not None and is_general(uid):
+        return "👑 GENERAL — SUPER ADMIN"
     current = RANKS[0][1]
     for req, title in RANKS:
         if wins >= req:
@@ -725,27 +738,39 @@ def broadcast_room(code, text, reply_markup=None, exclude_uid=None):
             pass
 
 def turn_status_text(room):
+    """Boshlanishida ko'rsatiladigan yagona, ixcham o'yinchi jadvali."""
     order = room.get("turn_order", [])
     if not order:
         return "🎲 Navbat hali belgilanmagan."
-    current = room.get("turn_index", 0) % len(order)
-    lines = [f"🎲 <b>O'YIN NAVBATI — {room.get('turn_cycle', 1)}-aylanish</b>"]
-    for pos, pid in enumerate(order):
-        player = room["players"].get(pid)
+    lines = ["🎲 <b>O'YINCHILAR NAVBATI</b>"]
+    for pos, pid in enumerate(order, 1):
+        player = room.get("players", {}).get(pid)
         if not player:
             continue
+        name = player_name_html(pid, player.get("name", "O'yinchi"))
         opened = len([k for k in player.get("revealed", set()) if k != "special"])
         total = len([k for k in player.get("cards", {}) if k != "special"])
         if not player.get("alive"):
             mark = "👻"
         elif opened >= total:
             mark = "✅"
-        elif pos == current:
-            mark = "▶️ <b>HOZIR NAVBATI</b>"
         else:
             mark = "⏳"
-        lines.append(f"{pos + 1}. {mark} — {player['name']} ({opened}/{total} karta)")
+        lines.append(f"{pos}. {mark} {name} — {opened}/{total} karta")
     return "\n".join(lines)
+
+def turn_reminder_text(room):
+    """Har navbatda jadvalni qayta yubormasdan bir qatorli eslatma."""
+    order = room.get("turn_order", [])
+    if not order:
+        return "🎲 Navbat hali belgilanmagan."
+    current = room.get("turn_index", 0) % len(order)
+    pid = order[current]
+    player = room.get("players", {}).get(pid)
+    if not player:
+        return "🎲 Keyingi navbat aniqlanmoqda."
+    current_name = player.get("name") or "O'yinchi"
+    return f"▶️ <b>Navbat:</b> {player_name_html(pid, current_name)}"
 
 def process_turns(code):
     """AI navbatlarini avtomatik bajaradi; inson navbatida to'xtab kutadi."""
@@ -782,7 +807,7 @@ def process_turns(code):
                 steps += 1
                 continue
             if not player.get("is_ai"):
-                status = turn_status_text(room)
+                status = turn_reminder_text(room)
                 human_id = pid
                 break
             pick = random.choice(unopened)
@@ -793,18 +818,17 @@ def process_turns(code):
             room["turn_index"] = (idx + 1) % len(order)
             if room["turn_index"] == 0:
                 room["turn_cycle"] = room.get("turn_cycle", 1) + 1
-            status = turn_status_text(room)
-        broadcast_room(code, f"🤖 <b>{ai_name}</b> navbati: kartasini ochdi.\n<b>{CARD_TITLES[pick]}:</b> {ai_value}\n\n{status}")
+            status = turn_reminder_text(room)
+        broadcast_room(code, f"🤖 <b>{html.escape(str(ai_name))}</b> navbatida kartasini ochdi: <b>{CARD_TITLES[pick]}:</b> {html.escape(str(ai_value))}\n{status}")
         steps += 1
     else:
         # Navbatda ochilmagan kartasi bor tirik o'yinchi qolmagan.
-        status = turn_status_text(room)
-        broadcast_room(code, "🏁 <b>Barcha tirik o'yinchilar kartalarini ochib bo'lishdi!</b>\nOvoz berishni boshlash mumkin.\n\n" + status)
+        broadcast_room(code, "🏁 <b>Barcha tirik o'yinchilar kartalarini ochib bo'lishdi!</b> Ovoz berishni boshlash mumkin.")
         return
-    # Inson navbatida jadval hamma uchun, eslatma esa faqat o'sha o'yinchiga yuboriladi.
+    # Jadval boshida bir marta yuboriladi; keyin faqat ixcham navbat eslatmasi.
     broadcast_room(code, status)
     try:
-        bot.send_message(human_id, "🟢 <b>Endi sizning navbatingiz!</b> Bitta kartangizni oching.\n\n" + status)
+        bot.send_message(human_id, "🟢 <b>Endi sizning navbatingiz!</b> Bitta kartangizni oching.")
     except Exception:
         pass
 
@@ -816,10 +840,11 @@ def start_turn_sequence(code):
     random.shuffle(room["turn_order"])
     room["turn_index"] = 0
     room["turn_cycle"] = 1
+    broadcast_room(code, turn_status_text(room))
     process_turns(code)
 
-def build_certificate(winner_name, wins_count, cat_name, stability, cert_num):
-    rank = get_rank(wins_count)
+def build_certificate(winner_name, wins_count, cat_name, stability, cert_num, winner_id=None):
+    rank = get_rank(wins_count, winner_id)
     date_str = datetime.now().strftime("%d.%m.%Y")
     return (
         "╔══════════════════════════════╗\n"
@@ -1778,10 +1803,10 @@ def end_game_winners(code, winners):
         u = get_user(pid, p["name"])
         u["wins"] += 1
         cert_num = len(u["certs"]) + 1
-        cert_text = build_certificate(p["name"], u["wins"], room["catastrophe"], stability, cert_num)
+        cert_text = build_certificate(p["name"], u["wins"], room["catastrophe"], stability, cert_num, pid)
         u["certs"].append(cert_text)
         kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("📣 Sertifikatni ulashish", url=f"https://t.me/share/url?url=https://t.me/{bot_user}&text=🏆 Men Bunker o'yinida g'olib bo'ldim! Harbiy unvonim: {get_rank(u['wins'])}"))
+        kb.add(types.InlineKeyboardButton("📣 Sertifikatni ulashish", url=f"https://t.me/share/url?url=https://t.me/{bot_user}&text=🏆 Men Bunker o'yinida g'olib bo'ldim! Harbiy unvonim: {get_rank(u['wins'], pid)}"))
         bot.send_message(pid, cert_text, reply_markup=kb)
         bot.send_message(pid, "🎖️ Yangi o'yin boshlash uchun tugmalardan foydalaning:", reply_markup=main_kb(pid))
 
@@ -1938,9 +1963,9 @@ def btn_profile(message):
     total = u["games"]
     win_rate = round((u["wins"] / total) * 100, 1) if total > 0 else 0
     text = (
-        f"👤 <b>SHAXSIY PROFIL: {u['name']}</b>\n"
+        f"👤 <b>SHAXSIY PROFIL: {html.escape(display_player_name(uid, u['name']))}</b>{' <code>👑 GENERAL</code>' if is_general(uid) else ''}\n"
         f"🆔 ID: <code>{uid}</code>\n"
-        f"🎖️ <b>Harbiy unvon:</b> {get_rank(u['wins'])}\n\n"
+        f"🎖️ <b>Harbiy unvon:</b> {get_rank(u['wins'], uid)}\n\n"
         f"🎮 Jami o'yinlar: <b>{total}</b>\n"
         f"🏆 G'alabalar: <b>{u['wins']}</b>\n"
         f"💀 Mag'lubiyatlar: <b>{u['losses']}</b>\n"
@@ -2040,12 +2065,11 @@ def cb_view_cert(call):
 
 @bot.message_handler(func=lambda m: m.text == "🏆 Top 10 reyting")
 def btn_top10(message):
-    sorted_u = sorted(USERS.values(), key=lambda x: x["wins"], reverse=True)[:10]
     lines = ["🏆 <b>ENG KUCHLI 10 TA O'YINCHI:</b>\n"]
     medals = ["🥇", "🥈", "🥉"]
-    for idx, u in enumerate(sorted_u):
+    for idx, (pid, u) in enumerate(sorted(USERS.items(), key=lambda item: item[1]["wins"], reverse=True)[:10]):
         m = medals[idx] if idx < 3 else f"{idx+1}."
-        lines.append(f"{m} <b>{u['name']}</b> — {u['wins']} g'alaba ({get_rank(u['wins'])})")
+        lines.append(f"{m} {player_name_html(pid, u['name'])} — {u['wins']} g'alaba ({get_rank(u['wins'], pid)})")
     bot.send_message(message.from_user.id, "\n".join(lines))
 
 @bot.message_handler(func=lambda m: m.text == "🎁 Do'st taklif qilish")
@@ -2138,7 +2162,7 @@ def btn_turn_status(message):
     if code and code in ROOMS:
         room = ROOMS[code]
         if room.get("started"):
-            bot.send_message(message.from_user.id, turn_status_text(room))
+            bot.send_message(message.from_user.id, turn_status_text(room) + "\n\n" + turn_reminder_text(room))
         else:
             bot.send_message(message.from_user.id, "⏳ O'yin hali boshlanmagan.")
 
@@ -2239,7 +2263,7 @@ def cb_group_join(call):
     count = len(ROOMS[code]["players"])
     remaining = MAX_ROOM_PLAYERS - count
     suffix = " · XONA TO'LDI" if remaining == 0 else (f" · {remaining} ta joy qoldi" if count >= 46 else "")
-    bot.send_message(call.message.chat.id, f"👤 <b>{html.escape(display_player_name(uid, call.from_user.first_name))}</b> qo'shildi! (Jami: {count} kishi){suffix}")
+    bot.send_message(call.message.chat.id, f"👤 {player_name_html(uid, call.from_user.first_name)} qo'shildi! (Jami: {count} kishi){suffix}")
 
 
 @bot.message_handler(func=lambda m: m.text == "⚙️ Xona sozlamalari")
@@ -2250,17 +2274,18 @@ def btn_room_settings(message):
     if not room or room.get("host") != uid:
         return
     kb = types.InlineKeyboardMarkup(row_width=1)
-    for feature in ["voting", "chat", "whisper", "timer", "auto_timer", "last_word", "last_chance", "round_event", "ai_bots", "wheel", "reroll", "protection", "mystery_box", "antimat"]:
+    feature_labels = {"voting": "🗳️ Ovoz berish", "chat": "💬 Xona suhbati"}
+    for feature, title in feature_labels.items():
         policy = feature_policy(feature)
         if policy != "room_choice":
             status = "majburiy yoqilgan" if policy == "forced_on" else "majburiy o'chirilgan"
-            label = f"{feature}: {status} (o'zgartirib bo'lmaydi)"
+            label = f"{title}: {status}"
             kb.add(types.InlineKeyboardButton(label, callback_data="rset_locked"))
         else:
             enabled = feature_is_enabled(room, feature)
-            enabled_label = "YOQILGAN" if enabled else "OCHIRILGAN"
-            kb.add(types.InlineKeyboardButton(f"{feature}: {enabled_label}", callback_data=f"rset_{feature}_{code}"))
-    bot.send_message(uid, f"⚙️ <b>{code}-XONA SOZLAMALARI</b>\nBu sozlamalarni faqat xona egasi o'zgartira oladi.", reply_markup=kb)
+            enabled_label = "Yoqilgan" if enabled else "O'chirilgan"
+            kb.add(types.InlineKeyboardButton(f"{title}: {enabled_label}", callback_data=f"rset_{feature}_{code}"))
+    bot.send_message(uid, f"⚙️ <b>{code}-XONA SOZLAMALARI</b>\n\nBu yerda faqat 2 ta oddiy sozlama bor. Qolgan imkoniyatlarni GENERAL boshqaradi.", reply_markup=kb)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("rset_"))
 def cb_room_settings(call):
@@ -2282,8 +2307,9 @@ def cb_room_settings(call):
         return
     room.setdefault("room_settings", {})[feature] = not feature_is_enabled(room, feature)
     save_state()
-    new_label = "yoqildi" if room["room_settings"][feature] else "o'chirildi"
-    bot.answer_callback_query(call.id, f"{feature}: {new_label}")
+    new_label = "Yoqildi" if room["room_settings"][feature] else "O'chirildi"
+    feature_title = {"voting": "Ovoz berish", "chat": "Xona suhbati"}.get(feature, feature)
+    bot.answer_callback_query(call.id, f"{feature_title}: {new_label}")
     btn_room_settings(type("M", (), {"from_user": type("U", (), {"id": uid})()})())
 
 
@@ -2332,10 +2358,16 @@ def admin_panel_kb():
     kb.add(types.InlineKeyboardButton("✖️ O'rnatishni bekor qilish", callback_data="adm_cancelchan"))
     return kb
 
-@bot.message_handler(func=lambda m: m.text in ["👑 Admin panel", "👑 GENERAL panel"] and m.from_user.id == ADMIN_ID)
+@bot.message_handler(func=lambda m: m.text in ["👑 Admin panel", "👑 GENERAL panel"])
 def btn_admin_panel(message):
-    channel_info = REQUIRED_CHANNEL if REQUIRED_CHANNEL else "O'rnatilmagan"
-    bot.send_message(ADMIN_ID, f"👑 <b>GENERAL — SUPER ADMIN</b>\nKanal: <b>{channel_info}</b>\nFaol xonalar: <b>{len(ROOMS)}</b> · Foydalanuvchilar: <b>{len(USERS)}</b>\n\nBoshqaruv markazi:", reply_markup=admin_panel_kb())
+    if not is_general(message.from_user.id):
+        return
+    try:
+        channel_info = REQUIRED_CHANNEL if REQUIRED_CHANNEL else "O'rnatilmagan"
+        bot.send_message(message.chat.id, f"👑 <b>GENERAL — SUPER ADMIN</b>\nKanal: <b>{html.escape(channel_info)}</b>\nFaol xonalar: <b>{len(ROOMS)}</b> · Foydalanuvchilar: <b>{len(USERS)}</b>\n\nBoshqaruv markazi:", reply_markup=admin_panel_kb())
+    except Exception as exc:
+        print(f"[GENERAL PANEL ERROR] {type(exc).__name__}: {exc}")
+        bot.send_message(message.chat.id, "⚠️ General panelni ochishda xatolik yuz berdi. Xatolik Render Logs'ga yozildi.")
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_") and c.from_user.id == ADMIN_ID)
 def cb_admin_actions(call):
