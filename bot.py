@@ -1,16 +1,24 @@
 import os
 import re
+import html
 import time
 import random
 import threading
-from datetime import datetime
+import pickle
+import sqlite3
+import shutil
+from datetime import datetime, date, timedelta
 from flask import Flask
 import telebot
 from telebot import types
 
 # ==================== ASOSIY SOZLAMALAR ====================
 TOKEN = os.environ.get("BOT_TOKEN")
-ADMIN_ID = 6643384657
+# Render Environment'da SUPER_ADMIN_ID berilsa, shu ID yagona GENERAL bo'ladi.
+ADMIN_ID = int(os.environ.get("SUPER_ADMIN_ID", "6643384657"))
+MAX_ROOM_PLAYERS = 50
+DB_PATH = os.environ.get("DATABASE_PATH", "bunker.sqlite3")
+BACKUP_DIR = os.environ.get("BACKUP_DIR", "backups")
 
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 app = Flask(__name__)
@@ -30,6 +38,17 @@ GROUP_ROOM = {}     # chat_id -> room_code
 RANDOM_QUEUE = []   # tasodifiy xona kutuvchilari [uid1, uid2, ...]
 USERS = {}          # uid -> profil ma'lumotlari
 BANNED_USERS = set()
+ADMIN_INPUT_STATE = {}
+SPECTATOR_ROOM = {}   # spectator user_id -> room_code
+ANTIMAT_HISTORY = []  # oxirgi antimat hodisalari
+DATA_FILE = os.environ.get("BOT_DATA_FILE", "bunker_data.pkl")  # eski pickle faylini bir martalik import qilish uchun
+DATA_LOCK = threading.RLock()
+TURN_LOCK = threading.RLock()
+ADMIN_WATCH_ROOM = {}   # GENERAL nazorat qilayotgan xona: {admin_id: room_code}
+ADMIN_PERMISSIONS = {}  # staff_id -> {permission: bool}
+ADMIN_AUDIT_LOG = []
+ROOM_HISTORY = []
+FEATURE_POLICIES = {}   # feature -> forced_on / forced_off / room_choice
 
 # Admin boshqaruv tugmalari (barchasi Admin paneldan yoqib-o'chiriladi)
 SETTINGS = {
@@ -40,6 +59,7 @@ SETTINGS = {
     "auto_timer": True,     # 60+10 soniyalik avto-taymer
     "round_event": True,    # Raund hodisasi
     "last_word": True,      # 40 soniyalik oxirgi so'z
+    "last_chance": True,    # yakuniy ovozdan oldin himoya va qayta ovoz
     "ai_bots": True,        # Aqlli AI botlar
     "random_room": True,    # Tasodifiy xona
     "group_mode": True,     # Guruh ichida o'ynash
@@ -51,6 +71,253 @@ SETTINGS = {
     "maintenance": False    # Texnik ishlar rejimi
 }
 REQUIRED_CHANNEL = ""       # Masalan: @bunker_uz
+
+# ==================== MA'LUMOTLARNI SAQLASH VA KUNLIK TOPSHIRIQLAR ====================
+def _state_payload():
+    return {
+        "ROOMS": ROOMS, "USER_ROOM": USER_ROOM, "GROUP_ROOM": GROUP_ROOM,
+        "RANDOM_QUEUE": RANDOM_QUEUE, "USERS": USERS,
+        "BANNED_USERS": BANNED_USERS, "SETTINGS": SETTINGS,
+        "REQUIRED_CHANNEL": REQUIRED_CHANNEL,
+        "SPECTATOR_ROOM": SPECTATOR_ROOM,
+        "ANTIMAT_HISTORY": ANTIMAT_HISTORY[-500:],
+        "ADMIN_WATCH_ROOM": ADMIN_WATCH_ROOM,
+        "ADMIN_PERMISSIONS": ADMIN_PERMISSIONS,
+        "ADMIN_AUDIT_LOG": ADMIN_AUDIT_LOG[-2000:],
+        "ROOM_HISTORY": ROOM_HISTORY[-2000:],
+        "FEATURE_POLICIES": FEATURE_POLICIES,
+    }
+
+def _db_connect():
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL, updated_at TEXT NOT NULL)")
+    return conn
+
+def save_state():
+    """Holatni SQLite bazasiga atomik saqlaydi (Render Persistent Disk tavsiya etiladi)."""
+    try:
+        payload = pickle.dumps(_state_payload(), protocol=pickle.HIGHEST_PROTOCOL)
+        with DATA_LOCK:
+            conn = _db_connect()
+            try:
+                conn.execute(
+                    "INSERT INTO bot_state(id,payload,updated_at) VALUES(1,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+                    (sqlite3.Binary(payload), datetime.utcnow().isoformat())
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[SAVE ERROR] {exc}")
+
+def _apply_state(data):
+    global REQUIRED_CHANNEL
+    ROOMS.update(data.get("ROOMS", {}))
+    USER_ROOM.update(data.get("USER_ROOM", {}))
+    GROUP_ROOM.update(data.get("GROUP_ROOM", {}))
+    RANDOM_QUEUE.extend(x for x in data.get("RANDOM_QUEUE", []) if x not in RANDOM_QUEUE)
+    USERS.update(data.get("USERS", {}))
+    BANNED_USERS.update(data.get("BANNED_USERS", set()))
+    SETTINGS.update(data.get("SETTINGS", {}))
+    REQUIRED_CHANNEL = data.get("REQUIRED_CHANNEL", "")
+    SPECTATOR_ROOM.update(data.get("SPECTATOR_ROOM", {}))
+    ANTIMAT_HISTORY.extend(data.get("ANTIMAT_HISTORY", []))
+    ADMIN_WATCH_ROOM.update(data.get("ADMIN_WATCH_ROOM", {}))
+    ADMIN_PERMISSIONS.update(data.get("ADMIN_PERMISSIONS", {}))
+    ADMIN_AUDIT_LOG.extend(data.get("ADMIN_AUDIT_LOG", []))
+    ROOM_HISTORY.extend(data.get("ROOM_HISTORY", []))
+    FEATURE_POLICIES.update(data.get("FEATURE_POLICIES", {}))
+    for room in ROOMS.values():
+        if ADMIN_ID in room.get("players", {}):
+            old_name = str(room["players"][ADMIN_ID].get("name", "GENERAL"))
+            old_name = old_name.replace("👑 GENERAL · ", "", 1)
+            room["players"][ADMIN_ID]["name"] = display_player_name(ADMIN_ID, old_name)
+        room.setdefault("spectators", {})
+        room.setdefault("event_bonus", 0)
+        room.setdefault("last_chance_candidate", None)
+        room.setdefault("last_chance_round", False)
+        room.setdefault("last_chance_deadline", 0)
+        room.setdefault("votes", {})
+        room.setdefault("history", [])
+        room.setdefault("room_settings", {})
+    for uid, user in USERS.items():
+        user.setdefault("coins", 0)
+        user.setdefault("protection", 0)
+        user.setdefault("mystery_boxes", 0)
+        user.setdefault("premium_until", None)
+        user.setdefault("unlimited_features", set())
+
+def load_state():
+    """Avval SQLite bazani, bo'lmasa eski pickle faylini tiklaydi."""
+    data = None
+    try:
+        if os.path.exists(DB_PATH):
+            conn = _db_connect()
+            try:
+                row = conn.execute("SELECT payload FROM bot_state WHERE id=1").fetchone()
+                if row:
+                    data = pickle.loads(row[0])
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[DB RESTORE ERROR] {exc}")
+    if data is None and os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "rb") as f:
+                data = pickle.load(f)
+            print("[MIGRATION] Eski pickle ma'lumotlari SQLite'ga ko'chirilmoqda.")
+        except Exception as exc:
+            print(f"[LEGACY RESTORE ERROR] {exc}")
+    if data is not None:
+        _apply_state(data)
+        print(f"[RESTORE] {len(ROOMS)} xona, {len(USERS)} foydalanuvchi tiklandi.")
+        save_state()
+
+def create_backup():
+    """SQLite bazasining alohida nusxasini yaratadi; tashqi backup uchun BACKUP_DIR diskini ulang."""
+    try:
+        if not os.path.exists(DB_PATH):
+            save_state()
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        target = os.path.join(BACKUP_DIR, f"bunker_{stamp}.sqlite3")
+        src = sqlite3.connect(DB_PATH)
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        # Oxirgi 14 ta lokal nusxani saqlaymiz.
+        old = sorted([os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR) if f.endswith(".sqlite3")])
+        for filename in old[:-14]:
+            try: os.remove(filename)
+            except OSError: pass
+        print(f"[BACKUP] {target}")
+    except Exception as exc:
+        print(f"[BACKUP ERROR] {exc}")
+
+def backup_worker():
+    while True:
+        time.sleep(24 * 60 * 60)
+        create_backup()
+
+def audit(action, actor_id=ADMIN_ID, target_id=None, details=""):
+    ADMIN_AUDIT_LOG.append({
+        "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "actor": int(actor_id), "target": int(target_id) if target_id is not None else None,
+        "action": str(action)[:100], "details": str(details)[:500]
+    })
+    del ADMIN_AUDIT_LOG[:-2000]
+    save_state()
+
+def is_general(uid):
+    return int(uid) == ADMIN_ID
+
+def has_unlimited(uid, feature):
+    if is_general(uid):
+        return True
+    user = USERS.get(uid, {})
+    return feature in user.get("unlimited_features", set())
+
+def display_player_name(uid, name):
+    clean = str(name or "O'yinchi")
+    return f"👑 GENERAL · {clean}" if is_general(uid) else clean
+
+def archive_room(code, room, reason="closed"):
+    ROOM_HISTORY.append({
+        "code": str(code), "closed_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "reason": reason, "started": bool(room.get("started")),
+        "host": room.get("host"),
+        "players": [{"id": pid, "name": pl.get("name", "O'yinchi"), "is_ai": bool(pl.get("is_ai")), "alive": bool(pl.get("alive"))}
+                    for pid, pl in room.get("players", {}).items()],
+        "rounds": len(room.get("history", []))
+    })
+    del ROOM_HISTORY[:-2000]
+
+def remove_room_player(code, target_id, reason="admin_kick"):
+    """O'yinchini xonadan xavfsiz chiqaradi; oxirgi inson ketganda xona arxivlanib yopiladi."""
+    room = ROOMS.get(code)
+    if not room or target_id == ADMIN_ID:
+        return None
+    player = room.get("players", {}).pop(target_id, None)
+    if not player:
+        return None
+    USER_ROOM.pop(target_id, None)
+    if room.get("host") == target_id:
+        humans = [pid for pid, pl in room.get("players", {}).items() if not pl.get("is_ai")]
+        if humans:
+            room["host"] = humans[0]
+    broadcast_room(code, f"🚪 <b>{html.escape(player.get('name', 'Oyinchi'))}</b> xonadan chiqarildi.")
+    humans_left = [pid for pid, pl in room.get("players", {}).items() if not pl.get("is_ai")]
+    if not humans_left:
+        archive_room(code, room, reason)
+        for admin_id, watched in list(ADMIN_WATCH_ROOM.items()):
+            if watched == code: ADMIN_WATCH_ROOM.pop(admin_id, None)
+        for sid in list(room.get("spectators", {})):
+            SPECTATOR_ROOM.pop(sid, None)
+            try: bot.send_message(sid, "👁️ Kuzatayotgan xona yopildi.", reply_markup=main_kb(sid))
+            except Exception: pass
+        if room.get("group_id"):
+            GROUP_ROOM.pop(room["group_id"], None)
+        ROOMS.pop(code, None)
+    save_state()
+    return player
+
+def feature_policy(feature):
+    return FEATURE_POLICIES.get(feature, "room_choice")
+
+def feature_is_enabled(room, feature):
+    policy = feature_policy(feature)
+    if policy == "forced_on": return True
+    if policy == "forced_off": return False
+    return bool(room.get("room_settings", {}).get(feature, SETTINGS.get(feature, False)))
+
+def ensure_daily_tasks(user):
+    today = date.today().isoformat()
+    daily = user.setdefault("daily_tasks", {})
+    if daily.get("date") != today:
+        user["daily_tasks"] = {
+            "date": today,
+            "progress": {"play": 0, "reveal": 0, "vote": 0},
+            "claimed": False
+        }
+    return user["daily_tasks"]
+
+def daily_task_progress(uid, task, amount=1):
+    user = USERS.get(uid)
+    if not user:
+        return
+    daily = ensure_daily_tasks(user)
+    if daily.get("claimed"):
+        return
+    progress = daily["progress"]
+    progress[task] = progress.get(task, 0) + amount
+    if progress.get("play", 0) >= 1 and progress.get("reveal", 0) >= 2 and progress.get("vote", 0) >= 1:
+        daily["claimed"] = True
+        user["wheel_spins"] = user.get("wheel_spins", 0) + 1
+        try:
+            bot.send_message(uid, "🎯 <b>KUNLIK TOPSHIRIQLAR BAJARILDI!</b>\nSizga 1 ta Omad Barabani berildi. 🎰")
+        except Exception:
+            pass
+
+def daily_tasks_text(uid):
+    user = get_user(uid)
+    daily = ensure_daily_tasks(user)
+    pr = daily["progress"]
+    status = lambda key, goal: "✅" if pr.get(key, 0) >= goal else f"{pr.get(key, 0)}/{goal}"
+    reward = "🎁 Mukofot olindi" if daily.get("claimed") else "🎁 Mukofot: 1 ta Omad Barabani"
+    return (
+        "🎯 <b>KUNLIK TOPSHIRIQLAR</b>\n\n"
+        f"1. Bitta o'yinda qatnashing: <b>{status('play', 1)}</b>\n"
+        f"2. Ikkita kartangizni oching: <b>{status('reveal', 2)}</b>\n"
+        f"3. Bir marta ovoz bering: <b>{status('vote', 1)}</b>\n\n{reward}"
+    )
 
 # ==================== HARBIY UNVONLAR (17 BOSQICH) ====================
 RANKS = [
@@ -263,23 +530,57 @@ CARD_TITLES = {
 }
 
 # ==================== AVTO-ANTIMAT VA YORDAMCHI FUNKSIYALAR ====================
+# Kengaytirilgan haqorat/so'kinish filtri. Matn avval normallashtiriladi,
+# shuning uchun harflar orasiga belgi qo'yish yoki ayrim kirill/lotin
+# variantlarini ishlatish filtrlashni oson chetlab o'tmaydi.
+CYR_TO_LAT = str.maketrans({
+    "а":"a", "ә":"a", "б":"b", "в":"v", "г":"g", "ғ":"g", "д":"d",
+    "е":"e", "ё":"yo", "ж":"j", "з":"z", "и":"i", "й":"y", "к":"k",
+    "қ":"q", "л":"l", "м":"m", "н":"n", "о":"o", "п":"p", "р":"r",
+    "с":"s", "т":"t", "у":"u", "ў":"u", "ф":"f", "х":"x", "ҳ":"h",
+    "ц":"s", "ч":"ch", "ш":"sh", "щ":"sh", "ъ":"", "ь":"", "ы":"i",
+    "э":"e", "ю":"yu", "я":"ya"
+})
 BAD_WORDS_PATTERNS = [
-    r"s[i1!y*]+k", r"q[o0*]+t[o0a*]+q", r"am[i1*]*", r"jalab", r"j[a@*]l[a@*]b",
-    r"p[i1!*]+d[a@*]+r", r"g[a@*]+nd[o0*]+n", r"b[l1!*]+y[a@*]+t", r"s[u*]+k[a@*]",
-    r"x[u*]+y", r"p[i1!*]+z[d*]", r"y[e*]+b[a@*]", r"m[u*]+d[a@*]+k", r"sh[a@*]+l[a@*]+v",
-    r"f[u*]+c[k*]", r"b[i1!*]+t[c*]+h", r"n[a@*]+x[u*]+y", r"d[a@*]+l[b*]+a[y*]+o[b*]",
-    r"haromi", r"h[a@*]+r[o0*]+m[i1*]", r"itdan\s*tarqagan", r"onangni", r"otangni",
-    r"singlingni", r"opangni", r"og'zingga", r"kot", r"k[o0*]+t", r"qo'toq"
+    r"\b(?:sik|siyk|sikv|sikkan)\w*\b",
+    r"\b(?:qotoq|qotog|qotak|qo'toq|qotoq)\w*\b",
+    r"\b(?:jalab|jallab|jilab)\w*\b",
+    r"\b(?:pidar|pederast|pidor)\w*\b",
+    r"\b(?:gandon|gand[o0]n)\w*\b",
+    r"\b(?:blyat|blyad|bl[a@]t)\w*\b",
+    r"\b(?:suka|suka)\w*\b",
+    r"\b(?:xuy|xuylo|xyi)\w*\b",
+    r"\b(?:pizd|pizda|pizdets)\w*\b",
+    r"\b(?:yeb|yep|ebat|yebat)\w*\b",
+    r"\b(?:mudak|mudila|mud)\w*\b",
+    r"\b(?:shlyuxa|shlyuxa)\w*\b",
+    r"\b(?:nahuy|naxuy|naher)\w*\b",
+    r"\b(?:haromi|haromzada|xer|her)\w*\b",
+    r"\b(?:am|kot)\b",
+    r"\b(?:itdan\s+tarqagan|onangni|otangni|singlingni|opangni|ogzingga)\b",
+    r"\b(?:fuck|fucking|shit|bitch|asshole|motherfucker)\b",
+    r"\b(?:сука|бляд|блять|хуй|пизд|ебат|муд|гандон)\w*\b"
 ]
 
+def normalize_profanity_text(text):
+    value = (text or "").lower().translate(CYR_TO_LAT)
+    value = value.replace("@", "a").replace("$", "s").replace("0", "o").replace("1", "i")
+    # Oraga tire, nuqta va belgilar bilan ajratilgan so'zlarni ham tutadi.
+    value = re.sub(r"[^a-z0-9']+", " ", value)
+    value = re.sub(r"(.)\1{2,}", r"\1\1", value)
+    return re.sub(r"\s+", " ", value).strip()
+
 def check_profanity(text):
-    if not text:
+    clean = normalize_profanity_text(text)
+    if not clean:
         return False
-    clean = text.lower()
+    compact = clean.replace(" ", "")
     for pat in BAD_WORDS_PATTERNS:
-        if re.search(pat, clean):
+        if re.search(pat, clean, flags=re.IGNORECASE):
             return True
-    return False
+    # So'z orasiga bo'shliq/belgi qo'yib yozilgan ayrim keng tarqalgan shakllar.
+    spaced = ["s i k", "s u k a", "g a n d o n", "b l y a t", "p i z d a", "x u y"]
+    return any(term in clean for term in spaced) or compact in {"sik", "suka", "gandon", "blyat", "pizda", "xuy"}
 
 def get_user(uid, name="O'yinchi"):
     if uid not in USERS:
@@ -294,10 +595,20 @@ def get_user(uid, name="O'yinchi"):
             "wheel_spins": 0,
             "rerolls": 0,
             "warnings": 0,
-            "joined_at": datetime.now().strftime("%d.%m.%Y")
+            "joined_at": datetime.now().strftime("%d.%m.%Y"),
+            "daily_tasks": {},
+            "coins": 0, "protection": 0, "mystery_boxes": 0, "premium_until": None
         }
     else:
-        USERS[uid]["name"] = name
+        if name and name != "O'yinchi":
+            USERS[uid]["name"] = name
+        USERS[uid].setdefault("daily_tasks", {})
+    USERS[uid].setdefault("coins", 0)
+    USERS[uid].setdefault("protection", 0)
+    USERS[uid].setdefault("mystery_boxes", 0)
+    USERS[uid].setdefault("premium_until", None)
+    USERS[uid].setdefault("unlimited_features", set())
+    ensure_daily_tasks(USERS[uid])
     return USERS[uid]
 
 def is_banned(uid):
@@ -310,54 +621,65 @@ def check_force_sub(uid):
         member = bot.get_chat_member(REQUIRED_CHANNEL, uid)
         return member.status in ["member", "administrator", "creator"]
     except Exception:
-        return True
+        # Kanal tekshiruvi ishlamasa, majburiy obunani chetlab o'tkazmaymiz.
+        return False
 
 def handle_antimat(message):
     uid = message.from_user.id
-    if uid == ADMIN_ID or not SETTINGS["antimat"]:
+    if uid == ADMIN_ID or not feature_is_enabled(ROOMS.get(USER_ROOM.get(uid), {}), "antimat"):
         return False
     text = message.text or message.caption or ""
-    if check_profanity(text):
-        u = get_user(uid, message.from_user.first_name)
-        u["warnings"] += 1
+    if not check_profanity(text):
+        return False
+
+    u = get_user(uid, message.from_user.first_name)
+    u["warnings"] += 1
+    ANTIMAT_HISTORY.append({
+        "time": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+        "uid": uid, "name": u.get("name", "O'yinchi"),
+        "text": text[:500], "action": "ogohlantirish" if u["warnings"] == 1 else "blok"
+    })
+    del ANTIMAT_HISTORY[:-500]
+    save_state()
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+
+    if u["warnings"] == 1:
+        notice = (
+            "⚠️ <b>OGOHLANTIRISH (1/2):</b>\n\n"
+            "Botda so'kinish va haqorat qilish taqiqlangan. Yana bir marta takrorlansa, botdan bloklanasiz."
+        )
         try:
-            bot.delete_message(message.chat.id, message.message_id)
+            bot.send_message(uid, notice)
+        except Exception:
+            try:
+                bot.send_message(message.chat.id, f'⚠️ <a href="tg://user?id={uid}">Foydalanuvchi</a>, haqoratli so\'z ishlatmang. Bu birinchi ogohlantirish.')
+            except Exception:
+                pass
+        try:
+            bot.send_message(ADMIN_ID, f"🚨 <b>Antimat ogohlantirish (1/2):</b>\n👤 {html.escape(u['name'])} (<code>{uid}</code>)\n💬 Matn: <i>{html.escape(text)}</i>")
         except Exception:
             pass
-        if u["warnings"] == 1:
-            bot.send_message(
-                uid,
-                "⚠️ <b>OGOHLANTIRISH (1/2):</b>\n\n"
-                "Botda so'kinish va haqorat qilish qat'iyan taqiqlangan!\n"
-                "Yana <b>1 marta</b> takrorlansa, botdan avtomatik umrbod bloklanasiz!"
-            )
+    else:
+        BANNED_USERS.add(uid)
+        active_code = USER_ROOM.get(uid)
+        if active_code and active_code in ROOMS:
+            remove_room_player(active_code, uid, "antimat_auto_ban")
+        notice = "🚫 <b>SIZ BLOKLANDINGIZ!</b> Ikkinchi marta haqoratli so'z ishlatganingiz sababli botdan chetlatildingiz."
+        try:
+            bot.send_message(uid, notice)
+        except Exception:
             try:
-                bot.send_message(
-                    ADMIN_ID,
-                    f"🚨 <b>Antimat ogohlantirish (1/2):</b>\n"
-                    f"👤 {u['name']} (<code>{uid}</code>)\n"
-                    f"💬 Matn: <i>{text}</i>"
-                )
+                bot.send_message(message.chat.id, f'🚫 <a href="tg://user?id={uid}">Foydalanuvchi</a> takroriy haqorat sabab bloklandi.')
             except Exception:
                 pass
-        else:
-            BANNED_USERS.add(uid)
-            bot.send_message(
-                uid,
-                "🚫 <b>SIZ BLOKLANDINGIZ!</b>\n\n"
-                "Ikkinchi marta haqoratli so'z ishlatganingiz sababli botdan avtomatik chetlatildingiz."
-            )
-            try:
-                bot.send_message(
-                    ADMIN_ID,
-                    f"🔨 <b>AVTO-BLOK (2/2):</b>\n"
-                    f"👤 {u['name']} (<code>{uid}</code>) bloklandi!\n"
-                    f"💬 Matn: <i>{text}</i>"
-                )
-            except Exception:
-                pass
-        return True
-    return False
+        try:
+            bot.send_message(ADMIN_ID, f"🔨 <b>AVTO-BLOK (2/2):</b>\n👤 {html.escape(u['name'])} (<code>{uid}</code>) bloklandi!\n💬 Matn: <i>{html.escape(text)}</i>")
+        except Exception:
+            pass
+    return True
 
 def generate_room_code():
     while True:
@@ -376,11 +698,118 @@ def broadcast_room(code, text, reply_markup=None, exclude_uid=None):
             bot.send_message(pid, text, reply_markup=reply_markup)
         except Exception:
             pass
+    for sid in list(room.get("spectators", {}).keys()):
+        if sid == exclude_uid or sid in room.get("players", {}):
+            continue
+        try:
+            bot.send_message(sid, text, reply_markup=reply_markup)
+        except Exception:
+            pass
+    for admin_id, watched_code in list(ADMIN_WATCH_ROOM.items()):
+        if watched_code == code and admin_id != exclude_uid and admin_id not in room.get("players", {}):
+            try:
+                bot.send_message(admin_id, "🔎 <b>[GENERAL NAZORATI]</b>\n" + text, reply_markup=reply_markup)
+            except Exception:
+                pass
     if room.get("group_id"):
         try:
             bot.send_message(room["group_id"], text)
         except Exception:
             pass
+
+def turn_status_text(room):
+    order = room.get("turn_order", [])
+    if not order:
+        return "🎲 Navbat hali belgilanmagan."
+    current = room.get("turn_index", 0) % len(order)
+    lines = [f"🎲 <b>O'YIN NAVBATI — {room.get('turn_cycle', 1)}-aylanish</b>"]
+    for pos, pid in enumerate(order):
+        player = room["players"].get(pid)
+        if not player:
+            continue
+        opened = len([k for k in player.get("revealed", set()) if k != "special"])
+        total = len([k for k in player.get("cards", {}) if k != "special"])
+        if not player.get("alive"):
+            mark = "👻"
+        elif opened >= total:
+            mark = "✅"
+        elif pos == current:
+            mark = "▶️ <b>HOZIR NAVBATI</b>"
+        else:
+            mark = "⏳"
+        lines.append(f"{pos + 1}. {mark} — {player['name']} ({opened}/{total} karta)")
+    return "\n".join(lines)
+
+def process_turns(code):
+    """AI navbatlarini avtomatik bajaradi; inson navbatida to'xtab kutadi."""
+    if code not in ROOMS:
+        return
+    room = ROOMS[code]
+    order = room.get("turn_order", [])
+    if not room.get("started") or not order:
+        return
+    max_steps = max(1, len(order) * 9)
+    steps = 0
+    while steps < max_steps and code in ROOMS:
+        with TURN_LOCK:
+            room = ROOMS.get(code)
+            if not room:
+                return
+            order = room.get("turn_order", [])
+            if not order:
+                return
+            idx = room.get("turn_index", 0) % len(order)
+            pid = order[idx]
+            player = room["players"].get(pid)
+            if not player or not player.get("alive"):
+                room["turn_index"] = (idx + 1) % len(order)
+                if room["turn_index"] == 0:
+                    room["turn_cycle"] = room.get("turn_cycle", 1) + 1
+                steps += 1
+                continue
+            unopened = [k for k in CARD_TITLES if k != "special" and k not in player.get("revealed", set())]
+            if not unopened:
+                room["turn_index"] = (idx + 1) % len(order)
+                if room["turn_index"] == 0:
+                    room["turn_cycle"] = room.get("turn_cycle", 1) + 1
+                steps += 1
+                continue
+            if not player.get("is_ai"):
+                status = turn_status_text(room)
+                human_id = pid
+                break
+            pick = random.choice(unopened)
+            player["revealed"].add(pick)
+            room["history"].append(f"• {player['name']}: {CARD_TITLES[pick]} ({player['cards'][pick]}) ochdi")
+            ai_name = player["name"]
+            ai_value = player["cards"][pick]
+            room["turn_index"] = (idx + 1) % len(order)
+            if room["turn_index"] == 0:
+                room["turn_cycle"] = room.get("turn_cycle", 1) + 1
+            status = turn_status_text(room)
+        broadcast_room(code, f"🤖 <b>{ai_name}</b> navbati: kartasini ochdi.\n<b>{CARD_TITLES[pick]}:</b> {ai_value}\n\n{status}")
+        steps += 1
+    else:
+        # Navbatda ochilmagan kartasi bor tirik o'yinchi qolmagan.
+        status = turn_status_text(room)
+        broadcast_room(code, "🏁 <b>Barcha tirik o'yinchilar kartalarini ochib bo'lishdi!</b>\nOvoz berishni boshlash mumkin.\n\n" + status)
+        return
+    # Inson navbatida jadval hamma uchun, eslatma esa faqat o'sha o'yinchiga yuboriladi.
+    broadcast_room(code, status)
+    try:
+        bot.send_message(human_id, "🟢 <b>Endi sizning navbatingiz!</b> Bitta kartangizni oching.\n\n" + status)
+    except Exception:
+        pass
+
+def start_turn_sequence(code):
+    if code not in ROOMS:
+        return
+    room = ROOMS[code]
+    room["turn_order"] = [pid for pid, pl in room["players"].items() if pl.get("alive")]
+    random.shuffle(room["turn_order"])
+    room["turn_index"] = 0
+    room["turn_cycle"] = 1
+    process_turns(code)
 
 def build_certificate(winner_name, wins_count, cat_name, stability, cert_num):
     rank = get_rank(wins_count)
@@ -414,6 +843,7 @@ def calculate_bunker_stability(room):
             score -= 7
         if any(w in lug for w in ["dori", "suv", "urug'", "asbob", "filtr", "aptechka", "non", "qozon"]):
             score += 10
+    score += room.get("event_bonus", 0)
     return max(15, min(99, score))
 
 # ==================== AI BOTLAR MANTIQI ====================
@@ -439,7 +869,7 @@ def add_ai_to_room(code):
     return name
 
 def ai_take_turn(code):
-    if code not in ROOMS or not SETTINGS["ai_bots"]:
+    if code not in ROOMS or not feature_is_enabled(ROOMS[code], "ai_bots"):
         return
     room = ROOMS[code]
     for pid, p in list(room["players"].items()):
@@ -468,6 +898,10 @@ def deal_cards(code):
     room = ROOMS[code]
     room["started"] = True
     room["history"] = []
+    room["event_bonus"] = 0
+    room["last_chance_candidate"] = None
+    room["last_chance_round"] = False
+    room["last_chance_deadline"] = 0
     mode = room.get("mode", "classic")
     bank = DATA_UZBEK if mode == "uzbek" else (DATA_COSMIC if mode == "cosmic" else DATA_CLASSIC)
 
@@ -510,50 +944,71 @@ def deal_cards(code):
         if not p.get("is_ai"):
             u = get_user(pid, p["name"])
             u["games"] += 1
+            daily_task_progress(pid, "play")
+    room["turn_order"] = []
+    room["turn_index"] = 0
+    room["turn_cycle"] = 1
 
 # ==================== KLAVIATURA VA EKRAN MATNLARI ====================
 def main_kb(uid):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    if uid in SPECTATOR_ROOM and SPECTATOR_ROOM[uid] in ROOMS:
+        kb.add("👁️ Tomoshabin holati", "🚪 Tomoshabinlikdan chiqish")
+        kb.add("🎯 Kunlik topshiriqlar")
+        if uid == ADMIN_ID: kb.add("👑 GENERAL panel", "🚪 Nazoratdan chiqish")
+        elif uid in ADMIN_PERMISSIONS: kb.add("🛡️ Xodim paneli")
+        return kb
     if uid in USER_ROOM and USER_ROOM[uid] in ROOMS:
         code = USER_ROOM[uid]
         room = ROOMS[code]
         is_host = (room["host"] == uid)
+        kb.add("🎯 Kunlik topshiriqlar", "👤 Mening profilim")
         if not room["started"]:
             if is_host:
+                kb.add("⚙️ Xona sozlamalari")
                 kb.add("🚀 O'yinni boshlash", "🎭 Rejimni tanlash")
-                if SETTINGS["ai_bots"]:
+                if feature_is_enabled(room, "ai_bots"):
                     kb.add("🤖 + AI Bot qo'shish", "🚫 O'yinchini haydash")
                 kb.add("📲 Do'stlarni taklif qilish", "👑 Boshlovchilikni berish")
             kb.add("👥 Xonadagilar", "🚪 Xonadan chiqish")
         else:
             p = room["players"].get(uid, {})
+            kb.add("📊 Navbat jadvali")
             if p.get("alive"):
                 kb.add("🃏 Mening kartalarim", "📋 Ochilgan kartalar")
-                if SETTINGS["whisper"]:
+                if feature_is_enabled(room, "protection") and (get_user(uid).get("protection", 0) > 0 or has_unlimited(uid, "protection")):
+                    kb.add("🛡️ Himoya ishlatish")
+                if feature_is_enabled(room, "whisper"):
                     kb.add("🤫 Yashirin maktub")
             else:
                 kb.add("📋 Ochilgan kartalar")
             if is_host:
-                if SETTINGS["voting"]:
+                kb.add("⚙️ Xona sozlamalari")
+                if feature_is_enabled(room, "voting"):
                     kb.add("🗳️ Ovoz berishni boshlash")
-                if SETTINGS["timer"]:
+                else:
+                    kb.add("⏭️ Ovozsiz chiqarish")
+                if feature_is_enabled(room, "timer"):
                     kb.add("⏳ Muhokama taymeri")
-                if SETTINGS["round_event"]:
+                if feature_is_enabled(room, "round_event"):
                     kb.add("🌪️ Raund hodisasi")
-                if SETTINGS["ai_bots"]:
-                    kb.add("🤖 AI navbatini yurish")
                 kb.add("🔄 Yangi raund", "🚫 O'yinchini haydash")
             kb.add("🚪 Xonadan chiqish")
+        if uid == ADMIN_ID: kb.add("👑 GENERAL panel", "🚪 Nazoratdan chiqish")
+        elif uid in ADMIN_PERMISSIONS: kb.add("🛡️ Xodim paneli")
     else:
         kb.add("➕ Xona yaratish", "🔑 Kod bilan kirish")
-        if SETTINGS["random_room"]:
+        kb.add("👁️ Tomoshabin bo'lish", "🎯 Kunlik topshiriqlar")
+        if feature_is_enabled({}, "random_room"):
             kb.add("🎲 Tasodifiy xona")
         kb.add("👤 Mening profilim", "🏆 Top 10 reyting")
-        if SETTINGS["referral"]:
+        if feature_is_enabled({}, "referral"):
             kb.add("🎁 Do'st taklif qilish")
         kb.add("📖 O'yin qoidalari")
         if uid == ADMIN_ID:
-            kb.add("👑 Admin panel")
+            kb.add("👑 GENERAL panel", "🚪 Nazoratdan chiqish")
+        elif uid in ADMIN_PERMISSIONS:
+            kb.add("🛡️ Xodim paneli")
     return kb
 
 def secret_cards_text(p):
@@ -584,8 +1039,10 @@ def secret_cards_kb(uid, p):
     if not p.get("special_used"):
         kb.add(types.InlineKeyboardButton("⚡ Maxsus kartani ISHLATISH", callback_data="use_special"))
     u = get_user(uid)
-    if SETTINGS["reroll"] and u.get("rerolls", 0) > 0:
-        kb.add(types.InlineKeyboardButton(f"🔄 Kartani almashtirish ({u['rerolls']} ta)", callback_data="use_reroll"))
+    player_room = ROOMS.get(USER_ROOM.get(uid), {})
+    if feature_is_enabled(player_room, "reroll") and (has_unlimited(uid, "reroll") or u.get("rerolls", 0) > 0):
+        reroll_label = "♾️ Cheksiz" if has_unlimited(uid, "reroll") else f"{u['rerolls']} ta"
+        kb.add(types.InlineKeyboardButton(f"🔄 Kartani almashtirish ({reroll_label})", callback_data="use_reroll"))
     return kb
 
 # ==================== START VA ASOSIY BUYRUQLAR ====================
@@ -605,7 +1062,7 @@ def cmd_start(message):
     args = message.text.split()
     if len(args) > 1:
         param = args[1]
-        if param.startswith("ref_") and is_new and SETTINGS["referral"]:
+        if param.startswith("ref_") and is_new and feature_is_enabled({}, "referral"):
             try:
                 ref_id = int(param.split("_")[1])
                 if ref_id != uid and ref_id in USERS:
@@ -653,10 +1110,17 @@ def cb_check_sub(call):
 
 # ==================== XONA YARATISH, KIRISH VA TASODIFIY XONA ====================
 def join_room_logic(uid, name, code):
+    if code not in ROOMS:
+        bot.send_message(uid, "❌ Bu xona endi mavjud emas.")
+        return False
     if uid in USER_ROOM:
         bot.send_message(uid, "⚠️ Avval joriy xonadan chiqing!", reply_markup=main_kb(uid))
-        return
+        return False
     room = ROOMS[code]
+    if len(room.get("players", {})) >= MAX_ROOM_PLAYERS:
+        bot.send_message(uid, "⛔ Xona to'ldi: maksimal 50 nafar o'yinchi.")
+        return False
+    name = display_player_name(uid, name)
     room["players"][uid] = {
         "name": name,
         "is_ai": False,
@@ -669,8 +1133,13 @@ def join_room_logic(uid, name, code):
         "muted_vote": False
     }
     USER_ROOM[uid] = code
+    save_state()
     bot.send_message(uid, f"✅ <b>{code}</b>-xonaga qo'shildingiz! Boshlovchi o'yinni boshlashini kuting.", reply_markup=main_kb(uid))
-    broadcast_room(code, f"👤 <b>{name}</b> xonaga qo'shildi! (Jami: {len(room['players'])} kishi)", exclude_uid=uid)
+    count = len(room["players"])
+    remaining = MAX_ROOM_PLAYERS - count
+    suffix = " · XONA TO'LDI" if remaining == 0 else (f" · {remaining} ta joy qoldi" if count >= 46 else "")
+    broadcast_room(code, f"👤 <b>{html.escape(name)}</b> xonaga qo'shildi! (Jami: {count} kishi){suffix}", exclude_uid=uid)
+    return True
 
 @bot.message_handler(func=lambda m: m.text == "➕ Xona yaratish")
 def btn_create_room(message):
@@ -691,9 +1160,11 @@ def btn_create_room(message):
         "votes": {},
         "voting_active": False,
         "history": [],
+        "spectators": {}, "event_bonus": 0, "last_chance_candidate": None, "last_chance_round": False,
+        "room_settings": {},
         "players": {
             uid: {
-                "name": message.from_user.first_name,
+                "name": display_player_name(uid, message.from_user.first_name),
                 "is_ai": False,
                 "alive": True,
                 "cards": {},
@@ -706,6 +1177,7 @@ def btn_create_room(message):
         }
     }
     USER_ROOM[uid] = code
+    save_state()
     bot.send_message(
         uid,
         f"✅ <b>Xona yaratildi!</b>\n\n"
@@ -726,18 +1198,20 @@ def btn_join_code(message):
 def step_join_code(message):
     uid = message.from_user.id
     code = (message.text or "").strip()
-    if code not in ROOMS:
-        bot.send_message(uid, "❌ Bunday xona topilmadi.", reply_markup=main_kb(uid))
+    if not code.isdigit() or len(code) != 4 or code not in ROOMS:
+        prompt = bot.send_message(uid, "❌ Kod xato yoki bunday xona mavjud emas.\n\n🔢 Qayta 4 xonali xona kodini kiriting:")
+        bot.register_next_step_handler(prompt, step_join_code)
         return
     if ROOMS[code]["started"]:
-        bot.send_message(uid, "⚠️ Bu xonada o'yin allaqachon boshlangan!", reply_markup=main_kb(uid))
+        prompt = bot.send_message(uid, "⚠️ Bu xonada o'yin allaqachon boshlangan. Boshqa xona kodini kiriting:")
+        bot.register_next_step_handler(prompt, step_join_code)
         return
     join_room_logic(uid, message.from_user.first_name, code)
 
 @bot.message_handler(func=lambda m: m.text == "🎲 Tasodifiy xona")
 def btn_random_room(message):
     uid = message.from_user.id
-    if not SETTINGS["random_room"] or is_banned(uid):
+    if not feature_is_enabled({}, "random_room") or is_banned(uid):
         return
     if uid in USER_ROOM:
         bot.send_message(uid, "⚠️ Avval joriy xonadan chiqing!")
@@ -758,17 +1232,20 @@ def btn_random_room(message):
             "votes": {},
             "voting_active": False,
             "history": [],
+            "spectators": {}, "event_bonus": 0, "last_chance_candidate": None, "last_chance_round": False,
+            "room_settings": {},
             "players": {}
         }
         for pid in players_batch:
             pname = get_user(pid)["name"]
             ROOMS[code]["players"][pid] = {
-                "name": pname, "is_ai": False, "alive": True,
+                "name": display_player_name(pid, pname), "is_ai": False, "alive": True,
                 "cards": {}, "revealed": set(), "special_used": False,
                 "immunity": False, "double_vote": False, "muted_vote": False
             }
             USER_ROOM[pid] = code
             bot.send_message(pid, f"🎲 <b>Tasodifiy xona topildi! (Xona: {code})</b>\nO'yinchilar yig'ildi!", reply_markup=main_kb(pid))
+        save_state()
     else:
         bot.send_message(uid, f"⏳ Tasodifiy o'yinchilar qidirilmoqda... Navbatda: <b>{len(RANDOM_QUEUE)}/3</b> kishi.")
 
@@ -812,13 +1289,17 @@ def cb_set_mode(call):
 def btn_add_ai(message):
     uid = message.from_user.id
     code = USER_ROOM.get(uid)
-    if not code or ROOMS[code]["host"] != uid or not SETTINGS["ai_bots"]:
+    if not code or ROOMS[code]["host"] != uid or not feature_is_enabled(ROOMS[code], "ai_bots"):
         return
-    if len(ROOMS[code]["players"]) >= 21:
-        bot.send_message(uid, "⚠️ Xonada maksimal 21 ta o'yinchi bo'lishi mumkin!")
+    if len(ROOMS[code]["players"]) >= MAX_ROOM_PLAYERS:
+        bot.send_message(uid, "⛔ Xonada maksimal 50 nafar o'yinchi bo'lishi mumkin!")
         return
     ai_name = add_ai_to_room(code)
-    broadcast_room(code, f"🤖 Xonaga sun'iy o'yinchi qo'shildi: <b>{ai_name}</b> (Jami: {len(ROOMS[code]['players'])} kishi)")
+    count = len(ROOMS[code]["players"])
+    remaining = MAX_ROOM_PLAYERS - count
+    suffix = " · XONA TO'LDI" if remaining == 0 else (f" · {remaining} ta joy qoldi" if count >= 46 else "")
+    broadcast_room(code, f"🤖 Xonaga sun'iy o'yinchi qo'shildi: <b>{ai_name}</b> (Jami: {count} kishi){suffix}")
+    save_state()
 
 @bot.message_handler(func=lambda m: m.text in ["🚀 O'yinni boshlash", "🔄 Yangi raund"])
 def btn_start_game(message):
@@ -844,13 +1325,15 @@ def btn_start_game(message):
             continue
         bot.send_message(pid, intro, reply_markup=main_kb(pid))
         bot.send_message(pid, secret_cards_text(p), reply_markup=secret_cards_kb(pid, p))
-
-@bot.message_handler(func=lambda m: m.text == "🤖 AI navbatini yurish")
-def btn_ai_turn(message):
-    uid = message.from_user.id
-    code = USER_ROOM.get(uid)
-    if code and ROOMS[code]["host"] == uid:
-        ai_take_turn(code)
+    for sid in room.get("spectators", {}):
+        try:
+            bot.send_message(sid, "👁️ <b>TOMOSHABIN REJIMI</b>\n\n" + intro, reply_markup=main_kb(sid))
+        except Exception:
+            pass
+    start_turn_sequence(code)
+    if random.random() < 0.45:
+        trigger_random_event(code)
+    save_state()
 
 # ==================== KARTA OCHISH, MAXSUS KARTALAR VA REROLL ====================
 @bot.message_handler(func=lambda m: m.text == "🃏 Mening kartalarim")
@@ -872,14 +1355,31 @@ def cb_reveal_card(call):
     if not p or not p["alive"]:
         return
     k = call.data.split("_")[1]
-    if k in p["revealed"]:
-        bot.answer_callback_query(call.id, "Bu karta ochilgan!")
+    if k not in CARD_TITLES or k == "special":
+        bot.answer_callback_query(call.id, "Noto'g'ri karta.", show_alert=True)
         return
-    p["revealed"].add(k)
-    room["history"].append(f"• {p['name']}: {CARD_TITLES[k]} ({p['cards'][k]}) ochdi")
+    with TURN_LOCK:
+        order = room.get("turn_order", [])
+        current = order[room.get("turn_index", 0) % len(order)] if order else None
+        if current != uid:
+            bot.answer_callback_query(call.id, "⏳ Hozir sizning navbatingiz emas!", show_alert=True)
+            return
+        if k in p["revealed"]:
+            bot.answer_callback_query(call.id, "Bu karta ochilgan!")
+            return
+        p["revealed"].add(k)
+        daily_task_progress(uid, "reveal")
+        room["history"].append(f"• {p['name']}: {CARD_TITLES[k]} ({p['cards'][k]}) ochdi")
+        room["turn_index"] = (room.get("turn_index", 0) + 1) % len(order)
+        if room["turn_index"] == 0:
+            room["turn_cycle"] = room.get("turn_cycle", 1) + 1
     bot.answer_callback_query(call.id, f"{CARD_TITLES[k]} ochildi!")
-    bot.edit_message_text(secret_cards_text(p), uid, call.message.message_id, reply_markup=secret_cards_kb(uid, p))
-    broadcast_room(code, f"🔓 <b>{p['name']}</b> o'z kartasini ochdi:\n<b>{CARD_TITLES[k]}:</b> {p['cards'][k]}")
+    try:
+        bot.edit_message_text(secret_cards_text(p), uid, call.message.message_id, reply_markup=secret_cards_kb(uid, p))
+    except Exception:
+        pass
+    broadcast_room(code, f"🔓 <b>{p['name']}</b> o'z navbatida kartasini ochdi:\n<b>{CARD_TITLES[k]}:</b> {p['cards'][k]}")
+    process_turns(code)
 
 @bot.callback_query_handler(func=lambda c: c.data == "use_special")
 def cb_use_special(call):
@@ -889,7 +1389,7 @@ def cb_use_special(call):
         return
     room = ROOMS[code]
     p = room["players"].get(uid)
-    if not p or not p["alive"] or p.get("special_used"):
+    if not p or not p["alive"] or (p.get("special_used") and not has_unlimited(uid, "special")):
         return
     sp = p["special_code"]
     if sp in ["heal_self", "clear_phobia", "immunity", "double_vote"]:
@@ -907,6 +1407,7 @@ def cb_use_special(call):
         else:
             p["double_vote"] = True
             msg = f"⚖️ <b>{p['name']}</b> keyingi ovoz berish uchun 2X OVOZ faollashtirdi!"
+        if has_unlimited(uid, "special"): p["special_used"] = False
         bot.edit_message_text(secret_cards_text(p), uid, call.message.message_id, reply_markup=secret_cards_kb(uid, p))
         broadcast_room(code, msg)
     else:
@@ -924,7 +1425,7 @@ def cb_sp_target(call):
         return
     room = ROOMS[code]
     p = room["players"][uid]
-    if p.get("special_used"):
+    if p.get("special_used") and not has_unlimited(uid, "special"):
         return
     tid = int(call.data.split("_")[1])
     tp = room["players"].get(tid)
@@ -957,12 +1458,13 @@ def cb_sp_target(call):
     elif sp == "mute_vote":
         tp["muted_vote"] = True
         broadcast_room(code, f"🚫 <b>{p['name']}</b> maxsus karta orqali <b>{tp['name']}</b> ni keyingi ovoz berishdan mahrum qildi!")
+    if has_unlimited(uid, "special"): p["special_used"] = False
 
 @bot.callback_query_handler(func=lambda c: c.data == "use_reroll")
 def cb_use_reroll(call):
     uid = call.from_user.id
     u = get_user(uid)
-    if u.get("rerolls", 0) <= 0:
+    if u.get("rerolls", 0) <= 0 and not has_unlimited(uid, "reroll"):
         return
     kb = types.InlineKeyboardMarkup(row_width=2)
     for k in ["prof", "health", "hobby", "phobia", "luggage", "trait"]:
@@ -974,10 +1476,10 @@ def cb_do_reroll(call):
     uid = call.from_user.id
     code = USER_ROOM.get(uid)
     u = get_user(uid)
-    if not code or u.get("rerolls", 0) <= 0:
+    if not code or (u.get("rerolls", 0) <= 0 and not has_unlimited(uid, "reroll")):
         return
     k = call.data.split("_")[1]
-    u["rerolls"] -= 1
+    if not has_unlimited(uid, "reroll"): u["rerolls"] -= 1
     room = ROOMS[code]
     bank = DATA_UZBEK if room["mode"] == "uzbek" else (DATA_COSMIC if room["mode"] == "cosmic" else DATA_CLASSIC)
     mapping = {"prof": "professions", "health": "health", "hobby": "hobbies", "phobia": "phobias", "luggage": "luggage", "trait": "traits"}
@@ -985,12 +1487,67 @@ def cb_do_reroll(call):
     bot.delete_message(uid, call.message.message_id)
     bot.send_message(uid, f"✅ <b>{CARD_TITLES[k]}</b> kartangiz muvaffaqiyatli almashtirildi!\n\n" + secret_cards_text(room["players"][uid]))
 
+@bot.message_handler(func=lambda m: m.text == "⏭️ Ovozsiz chiqarish")
+def btn_manual_elimination(message):
+    uid = message.from_user.id
+    code = USER_ROOM.get(uid)
+    room = ROOMS.get(code) if code else None
+    if not room or room.get("host") != uid or not room.get("started") or feature_is_enabled(room, "voting"):
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for pid, player in room.get("players", {}).items():
+        if player.get("alive") and not player.get("is_ai"):
+            kb.add(types.InlineKeyboardButton(player.get("name", "O'yinchi"), callback_data=f"manual_elim_{pid}"))
+    bot.send_message(uid, "⏭️ <b>Guruh o'zaro kelishdimi?</b> Chiqariladigan o'yinchini tanlang. Bu amal ovoz berishsiz bajariladi:", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("manual_elim_"))
+def cb_manual_elimination(call):
+    uid = call.from_user.id
+    code = USER_ROOM.get(uid)
+    room = ROOMS.get(code) if code else None
+    if not room or room.get("host") != uid or feature_is_enabled(room, "voting"):
+        bot.answer_callback_query(call.id, "Bu amal uchun ruxsat yo'q.", show_alert=True)
+        return
+    try: target = int(call.data.rsplit("_", 1)[1])
+    except Exception:
+        bot.answer_callback_query(call.id, "O'yinchi tanlovi noto'g'ri.", show_alert=True); return
+    player = room.get("players", {}).get(target)
+    if not player or not player.get("alive") or player.get("is_ai"):
+        bot.answer_callback_query(call.id, "Bu o'yinchini chiqarib bo'lmaydi.", show_alert=True); return
+    if player.get("immunity"):
+        player["immunity"] = False
+        bot.answer_callback_query(call.id, "🛡️ Bu o'yinchining himoyasi faol. Uni bu raundda chiqarib bo'lmaydi.", show_alert=True)
+        save_state()
+        return
+    player["alive"] = False
+    room["voting_active"] = False
+    room["votes"] = {}
+    room["last_chance_round"] = False
+    room["last_chance_candidate"] = None
+    room["history"].append(f"• {player['name']} xona egasi tasdig'i bilan ovozsiz chiqarildi")
+    all_cards = "\n".join([f"• <b>{CARD_TITLES[k]}:</b> {player.get('cards', {}).get(k, '—')}" for k in CARD_TITLES])
+    broadcast_room(code, f"⏭️ <b>OVOZSIZ QAROR:</b>\n\n❌ <b>{html.escape(player['name'])}</b> xona egasi tasdig'i bilan o'yindan chiqarildi.\n\n🔓 <b>Uning kartalari:</b>\n{all_cards}\n\n👻 U endi kuzatuvchi sifatida qoladi.")
+    user = get_user(target)
+    user["losses"] = user.get("losses", 0) + 1
+    try: bot.send_message(target, "👻 Siz o'yindan chiqdingiz, lekin kuzatuvchi sifatida qolishingiz mumkin.", reply_markup=main_kb(target))
+    except Exception: pass
+    if feature_is_enabled(room, "last_word"):
+        try: bot.send_message(target, "🎤 <b>OXIRGI SO'Z:</b> Chatda fikringizni yozishingiz mumkin.")
+        except Exception: pass
+        threading.Thread(target=last_word_timer, args=(code, player["name"]), daemon=True).start()
+    bot.answer_callback_query(call.id, "O'yinchi chiqarildi.")
+    alive_now = [(pid, pl) for pid, pl in room.get("players", {}).items() if pl.get("alive")]
+    slots = max(1, len(room.get("players", {})) // 2)
+    if len(alive_now) <= slots:
+        end_game_winners(code, alive_now)
+    save_state()
+
 # ==================== OVOZ BERISH, 40 SONIYALIK OXIRGI SO'Z VA YAKUN ====================
 @bot.message_handler(func=lambda m: m.text == "🗳️ Ovoz berishni boshlash")
 def btn_start_vote(message):
     uid = message.from_user.id
     code = USER_ROOM.get(uid)
-    if not code or ROOMS[code]["host"] != uid or not SETTINGS["voting"]:
+    if not code or ROOMS[code]["host"] != uid or not feature_is_enabled(ROOMS[code], "voting"):
         return
     room = ROOMS[code]
     room["votes"] = {}
@@ -1016,7 +1573,7 @@ def btn_start_vote(message):
         else:
             bot.send_message(pid, "🗳️ <b>OVOZ BERISH BOSHLANDI!</b>\nBunkerga kirmasligi kerak bo'lgan odamni tanlang:", reply_markup=kb)
 
-    if SETTINGS["auto_timer"]:
+    if feature_is_enabled(room, "auto_timer"):
         threading.Thread(target=vote_timeout_worker, args=(code,), daemon=True).start()
 
 def vote_timeout_worker(code):
@@ -1040,9 +1597,13 @@ def cb_cast_vote(call):
         bot.answer_callback_query(call.id, "Siz ovoz berib bo'lgansiz!")
         return
     tid = int(call.data.split("_")[1])
+    if tid not in room["players"] or not room["players"][tid].get("alive") or tid == uid:
+        bot.answer_callback_query(call.id, "Bu o'yinchini tanlab bo'lmaydi!", show_alert=True)
+        return
     weight = 2 if p.get("double_vote") else 1
     p["double_vote"] = False
     room["votes"][uid] = (tid, weight)
+    daily_task_progress(uid, "vote")
     bot.answer_callback_query(call.id, "✅ Ovozingiz qabul qilindi!")
     bot.edit_message_text("✅ Siz yashirin ovoz berdingiz. Qolganlar kutilmoqda...", uid, call.message.message_id)
 
@@ -1050,35 +1611,112 @@ def cb_cast_vote(call):
     if all(pid in room["votes"] for pid in alive_humans):
         finish_voting(code)
 
+def start_last_chance_vote(code):
+    room = ROOMS.get(code)
+    if not room or not room.get("started") or not room.get("last_chance_round"):
+        return
+    room["last_chance_deadline"] = 0
+    alive = [(pid, p) for pid, p in room["players"].items() if p.get("alive")]
+    if len(alive) < 2:
+        room["last_chance_round"] = False
+        return
+    room["votes"] = {}
+    room["voting_active"] = True
+    for pid, p in alive:
+        if p.get("is_ai") and not p.get("muted_vote"):
+            targets = [tid for tid, _ in alive if tid != pid]
+            if targets:
+                room["votes"][pid] = (random.choice(targets), 1)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for pid, p in alive:
+        kb.add(types.InlineKeyboardButton(f"❌ {p['name']}", callback_data=f"vote_{pid}"))
+    broadcast_room(code, "🗳️ <b>SO'NGGI IMKONIYAT — QAYTA OVOZ BERISH!</b>\nHimoya nutqidan keyin yana bir marta ovoz bering.")
+    for pid, p in alive:
+        if p.get("is_ai"):
+            continue
+        if not p.get("muted_vote"):
+            try:
+                bot.send_message(pid, "🗳️ <b>QAYTA OVOZ BERISH</b>\nKimni bunkerdan chiqarish kerak?", reply_markup=kb)
+            except Exception:
+                pass
+        else:
+            p["muted_vote"] = False
+    threading.Thread(target=vote_timeout_worker, args=(code,), daemon=True).start()
+
 def finish_voting(code):
-    room = ROOMS[code]
+    room = ROOMS.get(code)
+    if not room:
+        return
     room["voting_active"] = False
     tally = {}
-    for voter, (tid, w) in room["votes"].items():
-        tp = room["players"].get(tid)
-        if tp and tp.get("immunity"):
+    for voter, vote_data in room.get("votes", {}).items():
+        try:
+            tid, weight = vote_data
+        except Exception:
             continue
-        tally[tid] = tally.get(tid, 0) + w
+        tp = room["players"].get(tid)
+        if tp and tp.get("alive") and not tp.get("immunity"):
+            tally[tid] = tally.get(tid, 0) + weight
 
-    for p in room["players"].values():
-        p["immunity"] = False
+    for player in room["players"].values():
+        player["immunity"] = False
 
+    is_final_vote = bool(room.get("last_chance_round"))
     if not tally:
-        broadcast_room(code, "⚖️ Hech kimga ovoz o'tmadi! Keyingi raundga o'ting.")
+        room["last_chance_candidate"] = None
+        room["last_chance_round"] = False
+        room["last_chance_deadline"] = 0
+        broadcast_room(code, "⚖️ Hech kimga ovoz o'tmadi! Hech kim chiqarilmadi.")
+        save_state()
         return
 
     max_v = max(tally.values())
-    tied = [tid for tid, v in tally.items() if v == max_v]
-    if len(tied) > 1 and SETTINGS.get("duel", True):
-        names_tied = " va ".join([room["players"][tid]["name"] for tid in tied])
-        broadcast_room(code, f"⚖️ <b>DURANG (SUD DUELI):</b> {names_tied} teng ovoz oldi! 30 soniya himoya nutqi va qayta ovoz bering!")
+    tied = [tid for tid, value in tally.items() if value == max_v]
+    if len(tied) > 1:
+        room["last_chance_candidate"] = None
+        room["last_chance_round"] = False
+        room["last_chance_deadline"] = 0
+        names_tied = " va ".join([room["players"][tid]["name"] for tid in tied if tid in room["players"]])
+        broadcast_room(code, f"⚖️ <b>DURANG:</b> {names_tied} teng ovoz oldi. Bu safar hech kim chiqarilmadi.")
+        save_state()
         return
 
     kicked_id = tied[0]
-    kp = room["players"][kicked_id]
-    kp["alive"] = False
+    if not is_final_vote and feature_is_enabled(room, "last_chance"):
+        candidate = room["players"].get(kicked_id)
+        if candidate:
+            room["last_chance_candidate"] = kicked_id
+            room["last_chance_round"] = True
+            room["last_chance_deadline"] = time.time() + 20
+            room["votes"] = {}
+            broadcast_room(
+                code,
+                f"🎤 <b>SO'NGGI IMKONIYAT!</b>\n\n"
+                f"⚠️ <b>{candidate['name']}</b> hozircha eng ko'p ovoz oldi.\n"
+                "Unga o'zini himoya qilish uchun 20 soniya beriladi. Shundan so'ng qayta ovoz beriladi."
+            )
+            try:
+                if not candidate.get("is_ai"):
+                    bot.send_message(kicked_id, "🎤 <b>SO'NGGI IMKONIYAT!</b> 20 soniya ichida guruh/xona chatida o'zingizni himoya qiling.")
+            except Exception:
+                pass
+            def wait_then_revote(room_code=code):
+                current = ROOMS.get(room_code, {})
+                remaining = max(0, current.get("last_chance_deadline", time.time()) - time.time())
+                time.sleep(remaining)
+                start_last_chance_vote(room_code)
+            threading.Thread(target=wait_then_revote, daemon=True).start()
+            save_state()
+            return
 
-    all_cards = "\n".join([f"• <b>{CARD_TITLES[k]}:</b> {kp['cards'][k]}" for k in CARD_TITLES])
+    room["last_chance_candidate"] = None
+    room["last_chance_round"] = False
+    room["last_chance_deadline"] = 0
+    kp = room["players"].get(kicked_id)
+    if not kp:
+        return
+    kp["alive"] = False
+    all_cards = "\n".join([f"• <b>{CARD_TITLES[k]}:</b> {kp['cards'].get(k, '—')}" for k in CARD_TITLES])
     broadcast_room(
         code,
         f"🚪 <b>OVOZ BERISH NATIJASI:</b>\n\n"
@@ -1089,15 +1727,19 @@ def finish_voting(code):
     if not kp.get("is_ai"):
         u = get_user(kicked_id)
         u["losses"] += 1
-        bot.send_message(kicked_id, "👻 Siz o'yindan chiqdingiz, lekin <b>Kuzatuvchi</b> sifatida xonada qolib chatda yozishingiz mumkin!", reply_markup=main_kb(kicked_id))
-        if SETTINGS["last_word"]:
+        try:
+            bot.send_message(kicked_id, "👻 Siz o'yindan chiqdingiz, lekin <b>Kuzatuvchi</b> sifatida xonada qolishingiz mumkin!", reply_markup=main_kb(kicked_id))
+        except Exception:
+            pass
+        if feature_is_enabled(room, "last_word"):
             bot.send_message(kicked_id, "🎤 <b>OXIRGI SO'Z (40 soniya):</b> Chatga oxirgi fikringizni yozishingiz mumkin!")
             threading.Thread(target=last_word_timer, args=(code, kp["name"]), daemon=True).start()
 
-    alive_now = [(pid, p) for pid, p in room["players"].items() if p["alive"]]
+    alive_now = [(pid, player) for pid, player in room["players"].items() if player["alive"]]
     slots = max(1, len(room["players"]) // 2)
     if len(alive_now) <= slots:
         end_game_winners(code, alive_now)
+    save_state()
 
 def last_word_timer(code, name):
     time.sleep(30)
@@ -1141,7 +1783,7 @@ def end_game_winners(code, winners):
 def btn_timer_menu(message):
     uid = message.from_user.id
     code = USER_ROOM.get(uid)
-    if code and ROOMS[code]["host"] == uid and SETTINGS["timer"]:
+    if code and ROOMS[code]["host"] == uid and feature_is_enabled(ROOMS[code], "timer"):
         kb = types.InlineKeyboardMarkup(row_width=3)
         kb.add(
             types.InlineKeyboardButton("1 daqiqa", callback_data="tm_60"),
@@ -1172,7 +1814,7 @@ def cb_run_timer(call):
 def btn_round_event(message):
     uid = message.from_user.id
     code = USER_ROOM.get(uid)
-    if not code or ROOMS[code]["host"] != uid or not SETTINGS["round_event"]:
+    if not code or ROOMS[code]["host"] != uid or not feature_is_enabled(ROOMS[code], "round_event"):
         return
     events = [
         "💧 <b>FAVQULODDA HOLAT:</b> Bunkerda suv quvuri yorildi! Santexnik, Muhandis yoki Usta asboblari bo'lmasa suv tugaydi!",
@@ -1184,6 +1826,24 @@ def btn_round_event(message):
     ev = random.choice(events)
     ROOMS[code]["history"].append("• Raund hodisasi yuz berdi")
     broadcast_room(code, f"🌪️ <b>KUTILMAGAN RAUND HODISASI!</b>\n\n{ev}")
+
+def trigger_random_event(code):
+    room = ROOMS.get(code)
+    if not room or not room.get("started"):
+        return
+    events = [
+        ("💧 <b>SUV ZAXIRASI TOPILDI!</b> Bunkerning eski omboridan toza suv chiqdi. Barqarorlik +8.", 8),
+        ("⚡ <b>GENERATOR ISHDAN CHIQDI!</b> Elektr tizimiga zarar yetdi. Barqarorlik -8.", -8),
+        ("🧰 <b>TA'MIRLASH ASBOBLARI TOPILDI!</b> Bunker tizimlari mustahkamlandi. Barqarorlik +6.", 6),
+        ("🥫 <b>OZIQ-OVQAT ZAXIRASI BUZILDI!</b> Bir qism oziq-ovqat yaroqsiz bo'lib qoldi. Barqarorlik -6.", -6),
+        ("🌬️ <b>HAVO FILTRI TUZATILDI!</b> Havo aylanishi yaxshilandi. Barqarorlik +7.", 7),
+        ("📡 <b>TASHQI SIGNAL QABUL QILINDI!</b> Qutqaruv guruhi yaqin hududda ekanligi ma'lum bo'ldi. Barqarorlik o'zgarmadi.", 0)
+    ]
+    event_text, bonus = random.choice(events)
+    room["event_bonus"] = max(-20, min(20, room.get("event_bonus", 0) + bonus))
+    room.setdefault("history", []).append("• Kutilmagan hodisa: " + event_text.split("!")[0])
+    broadcast_room(code, "🎲 <b>KUTILMAGAN HODISA!</b>\n\n" + event_text)
+    save_state()
 
 @bot.message_handler(func=lambda m: m.text == "🚫 O'yinchini haydash")
 def btn_kick_menu(message):
@@ -1241,7 +1901,7 @@ def cb_transfer_host(call):
 def btn_whisper(message):
     uid = message.from_user.id
     code = USER_ROOM.get(uid)
-    if not code or not SETTINGS["whisper"]:
+    if not code or not feature_is_enabled(ROOMS.get(code, {}), "whisper"):
         return
     kb = types.InlineKeyboardMarkup(row_width=1)
     for pid, p in ROOMS[code]["players"].items():
@@ -1280,12 +1940,18 @@ def btn_profile(message):
         f"📈 G'alaba foizi: <b>{win_rate}%</b>\n"
         f"📜 Sertifikatlar: <b>{len(u['certs'])} ta</b>\n"
         f"👥 Taklif qilgan do'stlar: <b>{u['refs']} ta</b>\n\n"
-        f"🎰 Omad barabani zaxirasi: <b>{u['wheel_spins']} ta</b>\n"
-        f"🔄 Karta almashtirish zaxirasi: <b>{u['rerolls']} ta</b>"
+        f"🪙 Tangalar: <b>{'Cheksiz' if is_general(uid) else u['coins']}</b>\n"
+        f"🎰 Omad barabani zaxirasi: <b>{'Cheksiz' if has_unlimited(uid, 'wheel') else str(u['wheel_spins']) + ' ta'}</b>\n"
+        f"🔄 Karta almashtirish zaxirasi: <b>{'Cheksiz' if has_unlimited(uid, 'reroll') else str(u['rerolls']) + ' ta'}</b>\n"
+        f"🛡️ Himoya: <b>{'Cheksiz' if has_unlimited(uid, 'protection') else str(u['protection']) + ' ta'}</b>\n"
+        f"🎁 Sirli qutilar: <b>{'Cheksiz' if has_unlimited(uid, 'mystery_box') else str(u['mystery_boxes']) + ' ta'}</b>"
     )
     kb = types.InlineKeyboardMarkup()
-    if SETTINGS["wheel"] and u["wheel_spins"] > 0:
+    player_room = ROOMS.get(USER_ROOM.get(uid), {})
+    if feature_is_enabled(player_room, "wheel") and (u["wheel_spins"] > 0 or has_unlimited(uid, "wheel")):
         kb.add(types.InlineKeyboardButton("🎰 OMAD BARABANINI AYLANTIRISH!", callback_data="spin_wheel"))
+    if feature_is_enabled(player_room, "mystery_box") and (u.get("mystery_boxes", 0) > 0 or has_unlimited(uid, "mystery_box")):
+        kb.add(types.InlineKeyboardButton(f"🎁 Sirli qutini ochish ({'Cheksiz' if has_unlimited(uid, 'mystery_box') else str(u['mystery_boxes']) + ' ta'})", callback_data="open_mystery_box"))
     if u["certs"]:
         kb.add(types.InlineKeyboardButton("📜 Oxirgi sertifikatni ko'rish", callback_data="view_cert"))
     bot.send_message(uid, text, reply_markup=kb)
@@ -1294,9 +1960,11 @@ def btn_profile(message):
 def cb_spin_wheel(call):
     uid = call.from_user.id
     u = get_user(uid)
-    if u["wheel_spins"] <= 0:
+    room = ROOMS.get(USER_ROOM.get(uid), {})
+    if not feature_is_enabled(room, "wheel") or (u["wheel_spins"] <= 0 and not has_unlimited(uid, "wheel")):
+        bot.answer_callback_query(call.id, "Omad barabani hozircha ishlamaydi.", show_alert=True)
         return
-    u["wheel_spins"] -= 1
+    if not has_unlimited(uid, "wheel"): u["wheel_spins"] -= 1
     prizes = [
         ("win", "🏆 +1 G'alaba ochkosi qo'shildi!"),
         ("reroll", "🔄 +1 ta Kartani almashtirish huquqi berildi!"),
@@ -1312,6 +1980,50 @@ def cb_spin_wheel(call):
         u["wheel_spins"] += 1
     bot.answer_callback_query(call.id, "Baraban aylandi!")
     bot.send_message(uid, f"🎰 <b>OMAD BARABANI NATIJASI:</b>\n\n{desc}")
+
+@bot.message_handler(func=lambda m: m.text == "🛡️ Himoya ishlatish")
+def btn_use_protection(message):
+    uid = message.from_user.id
+    code = USER_ROOM.get(uid)
+    room = ROOMS.get(code) if code else None
+    player = room.get("players", {}).get(uid) if room else None
+    if not room or not player or not player.get("alive") or not feature_is_enabled(room, "protection"):
+        return
+    user = get_user(uid)
+    if not has_unlimited(uid, "protection") and user.get("protection", 0) <= 0:
+        bot.send_message(uid, "Himoya buyumingiz yo'q."); return
+    if player.get("immunity"):
+        bot.send_message(uid, "🛡️ Himoyangiz allaqachon faol."); return
+    if not has_unlimited(uid, "protection"):
+        user["protection"] -= 1
+    player["immunity"] = True
+    save_state()
+    bot.send_message(uid, "🛡️ Himoya faollashtirildi. Keyingi ovoz berishda sizga berilgan ovozlar hisoblanmaydi.")
+
+@bot.callback_query_handler(func=lambda c: c.data == "open_mystery_box")
+def cb_open_mystery_box(call):
+    uid = call.from_user.id
+    user = get_user(uid)
+    room = ROOMS.get(USER_ROOM.get(uid), {})
+    if not feature_is_enabled(room, "mystery_box"):
+        bot.answer_callback_query(call.id, "Sirli quti hozir o'chirilgan.", show_alert=True); return
+    if not has_unlimited(uid, "mystery_box") and user.get("mystery_boxes", 0) <= 0:
+        bot.answer_callback_query(call.id, "Sizda sirli quti yo'q.", show_alert=True); return
+    if not has_unlimited(uid, "mystery_box"):
+        user["mystery_boxes"] -= 1
+    prizes = [
+        ("coins", random.randint(50, 200), "🪙 tangalar"),
+        ("wheel_spins", 1, "🎰 omad barabani"),
+        ("rerolls", 1, "🔄 karta almashtirish"),
+        ("protection", 1, "🛡️ himoya"),
+        ("empty", 0, "💨 bo'sh quti")
+    ]
+    kind, amount, label = random.choice(prizes)
+    if kind != "empty": user[kind] = user.get(kind, 0) + amount
+    save_state()
+    audit("mystery_box_open", uid, details=f"{kind}:{amount}")
+    bot.answer_callback_query(call.id, "Sirli quti ochildi!")
+    bot.send_message(uid, f"🎁 <b>SIRLI QUTI NATIJASI</b>\n\nSizga: <b>{label}</b> tushdi!" + (f"\nMiqdor: {amount}" if amount else ""))
 
 @bot.callback_query_handler(func=lambda c: c.data == "view_cert")
 def cb_view_cert(call):
@@ -1356,12 +2068,72 @@ def btn_rules(message):
     )
     bot.send_message(message.from_user.id, text)
 
+@bot.message_handler(func=lambda m: m.text == "🎯 Kunlik topshiriqlar")
+def btn_daily_tasks(message):
+    uid = message.from_user.id
+    bot.send_message(uid, daily_tasks_text(uid))
+
+@bot.message_handler(func=lambda m: m.text == "👁️ Tomoshabin bo'lish")
+def btn_spectator_join(message):
+    uid = message.from_user.id
+    if uid in USER_ROOM or uid in SPECTATOR_ROOM:
+        bot.send_message(uid, "⚠️ Avval joriy xona yoki tomoshabinlikdan chiqing.")
+        return
+    prompt = bot.send_message(uid, "🔢 Kuzatmoqchi bo'lgan 4 xonali xona kodini kiriting:")
+    bot.register_next_step_handler(prompt, step_spectator_join)
+
+def step_spectator_join(message):
+    uid = message.from_user.id
+    code = (message.text or "").strip()
+    room = ROOMS.get(code)
+    if not code.isdigit() or len(code) != 4 or not room:
+        prompt = bot.send_message(uid, "❌ Xona kodi xato. Qayta kiriting:")
+        bot.register_next_step_handler(prompt, step_spectator_join)
+        return
+    room.setdefault("spectators", {})[uid] = message.from_user.first_name or "Tomoshabin"
+    SPECTATOR_ROOM[uid] = code
+    bot.send_message(uid, f"👁️ <b>{code}-xonaga tomoshabin sifatida qo'shildingiz.</b>\nSiz karta ocholmaysiz va ovoz bera olmaysiz, faqat o'yinni kuzatishingiz mumkin.", reply_markup=main_kb(uid))
+    if room.get("started"):
+        public_info = f"☢️ <b>JORIY O'YIN HOLATI</b>\n\n{room.get('catastrophe', '')}\n\n{room.get('bunker', '')}\n\n{turn_status_text(room)}"
+        bot.send_message(uid, public_info)
+    broadcast_room(code, f"👁️ <b>{html.escape(message.from_user.first_name or 'Tomoshabin')}</b> tomoshabin sifatida qo'shildi.")
+    save_state()
+
+@bot.message_handler(func=lambda m: m.text == "👁️ Tomoshabin holati")
+def btn_spectator_status(message):
+    uid = message.from_user.id
+    code = SPECTATOR_ROOM.get(uid)
+    if code in ROOMS:
+        room = ROOMS[code]
+        state = "o'yin davom etmoqda" if room.get("started") else "xona o'yin boshlanishini kutmoqda"
+        bot.send_message(uid, f"👁️ Siz {code}-xonani kuzatyapsiz.\nHolat: {state}\nO'yinchilar: {len(room.get('players', {}))}")
+
+@bot.message_handler(func=lambda m: m.text == "🚪 Tomoshabinlikdan chiqish")
+def btn_leave_spectator(message):
+    uid = message.from_user.id
+    code = SPECTATOR_ROOM.pop(uid, None)
+    if code in ROOMS:
+        ROOMS[code].setdefault("spectators", {}).pop(uid, None)
+        broadcast_room(code, "👁️ Bir tomoshabin kuzatishni to'xtatdi.")
+    bot.send_message(uid, "Tomoshabinlikdan chiqdingiz.", reply_markup=main_kb(uid))
+    save_state()
+
 @bot.message_handler(func=lambda m: m.text == "👥 Xonadagilar")
 def btn_room_players(message):
     code = USER_ROOM.get(message.from_user.id)
     if code and code in ROOMS:
         plist = [f"{'🟢' if p['alive'] else '👻'} {p['name']}" for p in ROOMS[code]["players"].values()]
         bot.send_message(message.from_user.id, f"👥 <b>Xonadagilar ({code}):</b>\n\n" + "\n".join(plist))
+
+@bot.message_handler(func=lambda m: m.text == "📊 Navbat jadvali")
+def btn_turn_status(message):
+    code = USER_ROOM.get(message.from_user.id)
+    if code and code in ROOMS:
+        room = ROOMS[code]
+        if room.get("started"):
+            bot.send_message(message.from_user.id, turn_status_text(room))
+        else:
+            bot.send_message(message.from_user.id, "⏳ O'yin hali boshlanmagan.")
 
 @bot.message_handler(func=lambda m: m.text == "📋 Ochilgan kartalar")
 def btn_revealed_all(message):
@@ -1385,6 +2157,17 @@ def btn_leave_room(message):
         p = ROOMS[code]["players"].pop(uid, None)
         humans_left = [pid for pid, pl in ROOMS[code]["players"].items() if not pl.get("is_ai")]
         if not humans_left:
+            archive_room(code, ROOMS[code], "last_human_left")
+            for admin_id, watched in list(ADMIN_WATCH_ROOM.items()):
+                if watched == code: ADMIN_WATCH_ROOM.pop(admin_id, None)
+            for sid in list(ROOMS[code].get("spectators", {})):
+                SPECTATOR_ROOM.pop(sid, None)
+                try:
+                    bot.send_message(sid, "👁️ Kuzatayotgan xona yopildi.", reply_markup=main_kb(sid))
+                except Exception:
+                    pass
+            if ROOMS[code].get("group_id"):
+                GROUP_ROOM.pop(ROOMS[code]["group_id"], None)
             del ROOMS[code]
         else:
             if ROOMS[code]["host"] == uid:
@@ -1396,21 +2179,27 @@ def btn_leave_room(message):
 # ==================== GURUH REJIMI (/bunker) ====================
 @bot.message_handler(commands=["bunker"])
 def cmd_group_bunker(message):
-    if message.chat.type == "private" or not SETTINGS["group_mode"]:
+    if message.chat.type == "private" or not feature_is_enabled({}, "group_mode"):
         return
     gid = message.chat.id
-    code = generate_room_code()
     uid = message.from_user.id
+    if uid in USER_ROOM or gid in GROUP_ROOM:
+        bot.reply_to(message, "⚠️ Siz yoki bu guruh allaqachon faol xonaga biriktirilgan.")
+        return
+    code = generate_room_code()
     ROOMS[code] = {
         "host": uid, "mode": "classic", "started": False, "group_id": gid,
         "catastrophe": "", "bunker": "", "votes": {}, "voting_active": False, "history": [],
+        "spectators": {}, "event_bonus": 0, "last_chance_candidate": None, "last_chance_round": False,
+        "room_settings": {},
         "players": {
-            uid: {"name": message.from_user.first_name, "is_ai": False, "alive": True,
+            uid: {"name": display_player_name(uid, message.from_user.first_name), "is_ai": False, "alive": True,
                   "cards": {}, "revealed": set(), "special_used": False, "immunity": False, "double_vote": False, "muted_vote": False}
         }
     }
     USER_ROOM[uid] = code
     GROUP_ROOM[gid] = code
+    save_state()
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("✅ O'yinga qo'shilish", callback_data=f"grpjoin_{code}"))
     bot.send_message(gid, f"☢️ <b>GURUHDA BUNKER O'YINI OCHILDI! (Xona: {code})</b>\n\nQo'shilish uchun tugmani bosing (maxfiy kartalar botning shaxsiy chatiga boradi):", reply_markup=kb)
@@ -1422,8 +2211,11 @@ def cb_group_join(call):
     if code not in ROOMS or ROOMS[code]["started"]:
         bot.answer_callback_query(call.id, "Xona yopilgan!")
         return
-    if uid in ROOMS[code]["players"]:
-        bot.answer_callback_query(call.id, "Siz allaqachon o'yindasiz!")
+    if uid in ROOMS[code]["players"] or uid in USER_ROOM:
+        bot.answer_callback_query(call.id, "Siz allaqachon boshqa xonadasiz yoki shu o'yindasiz!")
+        return
+    if len(ROOMS[code].get("players", {})) >= MAX_ROOM_PLAYERS:
+        bot.answer_callback_query(call.id, "⛔ Xona to'lgan: 50/50.", show_alert=True)
         return
     try:
         bot.send_message(uid, f"✅ Siz guruhdagi <b>{code}</b>-xonaga qo'shildingiz!", reply_markup=main_kb(uid))
@@ -1431,12 +2223,62 @@ def cb_group_join(call):
         bot.answer_callback_query(call.id, "⚠️ Avval botga kirib START tugmasini bosing!", show_alert=True)
         return
     ROOMS[code]["players"][uid] = {
-        "name": call.from_user.first_name, "is_ai": False, "alive": True,
+        "name": display_player_name(uid, call.from_user.first_name), "is_ai": False, "alive": True,
         "cards": {}, "revealed": set(), "special_used": False, "immunity": False, "double_vote": False, "muted_vote": False
     }
     USER_ROOM[uid] = code
+    save_state()
     bot.answer_callback_query(call.id, "✅ Qo'shildingiz!")
-    bot.send_message(call.message.chat.id, f"👤 <b>{call.from_user.first_name}</b> qo'shildi! (Jami: {len(ROOMS[code]['players'])} kishi)")
+    count = len(ROOMS[code]["players"])
+    remaining = MAX_ROOM_PLAYERS - count
+    suffix = " · XONA TO'LDI" if remaining == 0 else (f" · {remaining} ta joy qoldi" if count >= 46 else "")
+    bot.send_message(call.message.chat.id, f"👤 <b>{html.escape(display_player_name(uid, call.from_user.first_name))}</b> qo'shildi! (Jami: {count} kishi){suffix}")
+
+
+@bot.message_handler(func=lambda m: m.text == "⚙️ Xona sozlamalari")
+def btn_room_settings(message):
+    uid = message.from_user.id
+    code = USER_ROOM.get(uid)
+    room = ROOMS.get(code) if code else None
+    if not room or room.get("host") != uid:
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for feature in ["voting", "chat", "whisper", "timer", "auto_timer", "last_word", "last_chance", "round_event", "ai_bots", "wheel", "reroll", "protection", "mystery_box", "antimat"]:
+        policy = feature_policy(feature)
+        if policy != "room_choice":
+            status = "majburiy yoqilgan" if policy == "forced_on" else "majburiy o'chirilgan"
+            label = f"{feature}: {status} (o'zgartirib bo'lmaydi)"
+            kb.add(types.InlineKeyboardButton(label, callback_data="rset_locked"))
+        else:
+            enabled = feature_is_enabled(room, feature)
+            enabled_label = "YOQILGAN" if enabled else "OCHIRILGAN"
+            kb.add(types.InlineKeyboardButton(f"{feature}: {enabled_label}", callback_data=f"rset_{feature}_{code}"))
+    bot.send_message(uid, f"⚙️ <b>{code}-XONA SOZLAMALARI</b>\nBu sozlamalarni faqat xona egasi o'zgartira oladi.", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("rset_"))
+def cb_room_settings(call):
+    if call.data == "rset_locked":
+        bot.answer_callback_query(call.id, "Bu funksiya GENERAL tomonidan belgilangan.", show_alert=True)
+        return
+    parts = call.data.split("_")
+    if len(parts) < 3:
+        bot.answer_callback_query(call.id, "So'rov xato.", show_alert=True)
+        return
+    feature, code = parts[1], parts[2]
+    room = ROOMS.get(code)
+    uid = call.from_user.id
+    if not room or room.get("host") != uid:
+        bot.answer_callback_query(call.id, "Faqat xona egasi sozlay oladi.", show_alert=True)
+        return
+    if feature_policy(feature) != "room_choice":
+        bot.answer_callback_query(call.id, "GENERAL bu funksiyani majburiy belgilagan.", show_alert=True)
+        return
+    room.setdefault("room_settings", {})[feature] = not feature_is_enabled(room, feature)
+    save_state()
+    new_label = "yoqildi" if room["room_settings"][feature] else "o'chirildi"
+    bot.answer_callback_query(call.id, f"{feature}: {new_label}")
+    btn_room_settings(type("M", (), {"from_user": type("U", (), {"id": uid})()})())
+
 
 # ==================== ADMIN PANEL VA TO'LIQ BOSHQARUV ====================
 def admin_panel_kb():
@@ -1449,12 +2291,15 @@ def admin_panel_kb():
         "auto_timer": "⏰ Avto-taymer",
         "round_event": "🌪️ Raund hodisasi",
         "last_word": "🎤 Oxirgi so'z",
+        "last_chance": "🛟 So'nggi imkoniyat",
         "ai_bots": "🤖 AI Botlar",
         "random_room": "🎲 Tasodifiy xona",
         "group_mode": "👥 Guruh rejimi",
         "referral": "🎁 Referal",
         "wheel": "🎰 Omad barabani",
         "reroll": "🔄 Almashtirish",
+        "protection": "🛡️ Himoya",
+        "mystery_box": "🎁 Sirli quti",
         "antimat": "🤬 Avto-Antimat",
         "force_sub": "🔒 Majburiy obuna",
         "maintenance": "🛠️ Texnik ishlar"
@@ -1465,24 +2310,207 @@ def admin_panel_kb():
         types.InlineKeyboardButton("📊 Statistika", callback_data="adm_stats"),
         types.InlineKeyboardButton("📢 Xabar yuborish", callback_data="adm_broadcast")
     )
+    kb.add(types.InlineKeyboardButton("🏠 Xonalarni boshqarish", callback_data="adm_rooms"), types.InlineKeyboardButton("🤬 Antimat tarixi", callback_data="adm_antimatlog"))
+    kb.add(types.InlineKeyboardButton("🌐 Global ruxsatlar", callback_data="adm_policy"))
+    kb.add(types.InlineKeyboardButton("🛡️ Xodimlarni boshqarish", callback_data="adm_staff"), types.InlineKeyboardButton("🎁 Bonuslarni boshqarish", callback_data="adm_bonus"))
+    kb.add(types.InlineKeyboardButton("📚 Xona tarixi", callback_data="adm_history"), types.InlineKeyboardButton("📜 Admin harakatlari", callback_data="adm_audit"))
+    channel_label = "🔄 Kanalni almashtirish" if REQUIRED_CHANNEL else "📢 Kanalni o'rnatish"
     kb.add(
-        types.InlineKeyboardButton("📢 Kanal o'rnatish", callback_data="adm_setchan"),
-        types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data="adm_unban")
+        types.InlineKeyboardButton(channel_label, callback_data="adm_setchan"),
+        types.InlineKeyboardButton("⛔ Foydalanuvchini bloklash", callback_data="adm_ban")
     )
+    kb.add(types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data="adm_unban"))
+    if REQUIRED_CHANNEL:
+        kb.add(types.InlineKeyboardButton("🗑 O'rnatilgan kanalni bekor qilish", callback_data="adm_removechan"))
+    kb.add(types.InlineKeyboardButton("✖️ O'rnatishni bekor qilish", callback_data="adm_cancelchan"))
     return kb
 
-@bot.message_handler(func=lambda m: m.text == "👑 Admin panel" and m.from_user.id == ADMIN_ID)
+@bot.message_handler(func=lambda m: m.text in ["👑 Admin panel", "👑 GENERAL panel"] and m.from_user.id == ADMIN_ID)
 def btn_admin_panel(message):
-    bot.send_message(ADMIN_ID, "👑 <b>ADMIN BOSHQARUV MARKAZI:</b>\nBarcha funksiyalarni shu yerdan yoqib-o'chiring:", reply_markup=admin_panel_kb())
+    channel_info = REQUIRED_CHANNEL if REQUIRED_CHANNEL else "O'rnatilmagan"
+    bot.send_message(ADMIN_ID, f"👑 <b>GENERAL — SUPER ADMIN</b>\nKanal: <b>{channel_info}</b>\nFaol xonalar: <b>{len(ROOMS)}</b> · Foydalanuvchilar: <b>{len(USERS)}</b>\n\nBoshqaruv markazi:", reply_markup=admin_panel_kb())
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_") and c.from_user.id == ADMIN_ID)
 def cb_admin_actions(call):
+    global REQUIRED_CHANNEL
     data_str = call.data
-    if data_str.startswith("adm_tog_"):
+    if data_str == "adm_policy":
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for key in ["voting", "timer", "auto_timer", "last_word", "last_chance", "whisper", "round_event", "ai_bots", "chat", "wheel", "reroll", "protection", "mystery_box", "antimat"]:
+            policy = feature_policy(key)
+            label = {"room_choice": "Xona tanlaydi", "forced_on": "Majburiy yoqilgan", "forced_off": "Majburiy o'chirilgan"}.get(policy, "Xona tanlaydi")
+            kb.add(types.InlineKeyboardButton(f"{key}: {label}", callback_data=f"adm_pol_{key}"))
+        bot.send_message(ADMIN_ID, "🌐 <b>GLOBAL FUNKSIYA RUXSATLARI</b>\nTugmani bosib holatni almashtiring: Xona tanlaydi → Majburiy yoqilgan → Majburiy o'chirilgan.", reply_markup=kb)
+    elif data_str.startswith("adm_pol_"):
+        key = data_str.replace("adm_pol_", "", 1)
+        allowed = {"voting", "timer", "auto_timer", "last_word", "last_chance", "whisper", "round_event", "ai_bots", "chat", "wheel", "reroll", "protection", "mystery_box", "antimat"}
+        if key not in allowed:
+            bot.answer_callback_query(call.id, "Noma'lum funksiya.", show_alert=True)
+            return
+        cycle = {"room_choice": "forced_on", "forced_on": "forced_off", "forced_off": "room_choice"}
+        FEATURE_POLICIES[key] = cycle.get(feature_policy(key), "room_choice")
+        audit("feature_policy", ADMIN_ID, details=f"{key}={FEATURE_POLICIES[key]}")
+        bot.answer_callback_query(call.id, f"{key}: {FEATURE_POLICIES[key]}")
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for feature in sorted(allowed):
+            policy = feature_policy(feature)
+            label = {"room_choice": "Xona tanlaydi", "forced_on": "Majburiy yoqilgan", "forced_off": "Majburiy o'chirilgan"}[policy]
+            kb.add(types.InlineKeyboardButton(f"{feature}: {label}", callback_data=f"adm_pol_{feature}"))
+        bot.edit_message_reply_markup(ADMIN_ID, call.message.message_id, reply_markup=kb)
+    elif data_str == "adm_staff":
+        lines = ["🛡️ <b>ADMINISTRATORLAR</b>"]
+        for staff_id, perms in ADMIN_PERMISSIONS.items():
+            enabled = [k for k, v in perms.items() if v]
+            lines.append(f"\n• <code>{staff_id}</code> — {', '.join(enabled) if enabled else 'vazifa belgilanmagan'}")
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("➕ Administrator tayinlash", callback_data="adm_staff_add"))
+        kb.add(types.InlineKeyboardButton("➖ Administrator vakolatini bekor qilish", callback_data="adm_staff_remove"))
+        bot.send_message(ADMIN_ID, "\n".join(lines) + "\n\nRuxsat kalitlari: rooms_view, rooms_kick, stats_view, reports_view, user_ban, user_unban, broadcast", reply_markup=kb)
+    elif data_str == "adm_staff_add":
+        msg = bot.send_message(ADMIN_ID, "Yangi administrator uchun quyidagi formatda yuboring:\n<code>TELEGRAM_ID | rooms_view,rooms_kick,stats_view</code>\nFaqat kerakli vazifalarni yozing.")
+        bot.register_next_step_handler(msg, step_admin_staff_add)
+    elif data_str == "adm_staff_remove":
+        msg = bot.send_message(ADMIN_ID, "Vakolati bekor qilinadigan administratorning Telegram ID raqamini yuboring:")
+        bot.register_next_step_handler(msg, step_admin_staff_remove)
+    elif data_str == "adm_bonus":
+        msg = bot.send_message(ADMIN_ID, "🎁 Bonus berish yoki qaytarish uchun yuboring:\n<code>ID | bonus_turi | miqdor | give/revoke</code>\nTurlar: coins, wheel_spins, rerolls, protection, mystery_boxes, premium_days, unlimited_wheel, unlimited_reroll, unlimited_special, unlimited_protection, unlimited_mystery_box\nMisol: <code>123456789 | coins | 500 | give</code>")
+        bot.register_next_step_handler(msg, step_admin_bonus)
+    elif data_str == "adm_history":
+        if not ROOM_HISTORY:
+            bot.send_message(ADMIN_ID, "📚 Hozircha yopilgan xonalar tarixi yo'q.")
+        else:
+            lines = ["📚 <b>SO'NGGI XONA TARIXI</b>"]
+            for item in ROOM_HISTORY[-15:][::-1]:
+                lines.append(f"\n🏠 <code>{item['code']}</code> · {item.get('closed_at')} · {len(item.get('players', []))} ishtirokchi · {item.get('reason')}")
+            bot.send_message(ADMIN_ID, "\n".join(lines))
+    elif data_str == "adm_audit":
+        if not ADMIN_AUDIT_LOG:
+            bot.send_message(ADMIN_ID, "📜 Hozircha admin harakatlari qayd etilmagan.")
+        else:
+            lines = ["📜 <b>ADMIN HARAKATLARI</b>"]
+            for item in ADMIN_AUDIT_LOG[-20:][::-1]:
+                lines.append(f"\n{item['time']}\n👤 {item['actor']} → {item.get('target') or '-'}\n⚙️ {html.escape(item['action'])}: {html.escape(item.get('details', ''))}")
+            bot.send_message(ADMIN_ID, "\n".join(lines))
+    elif data_str.startswith("adm_watch_"):
+        room_code = data_str.replace("adm_watch_", "", 1)
+        room_data = ROOMS.get(room_code)
+        if not room_data:
+            bot.answer_callback_query(call.id, "Xona topilmadi.", show_alert=True)
+            return
+        ADMIN_WATCH_ROOM[ADMIN_ID] = room_code
+        players = room_data.get("players", {})
+        room_state_label = "o'yinda" if room_data.get("started") else "kutmoqda"
+        lines = [f"🔎 <b>GENERAL NAZORATI: {room_code}</b>", f"Holat: {room_state_label}", f"O'yinchilar: {len(players)}/50", ""]
+        for pid, pl in players.items():
+            player_name = html.escape(str(pl.get("name") or "Oyinchi"))
+            player_kind = "AI" if pl.get("is_ai") else str(pid)
+            player_status = "faol" if pl.get("alive") else "chiqarilgan"
+            lines.append(f"• {player_name} — {player_kind} — {player_status}")
+        bot.answer_callback_query(call.id, "Nazorat rejimi yoqildi.")
+        bot.send_message(ADMIN_ID, "\n".join(lines) + "\n\nXonadagi keyingi umumiy voqealar sizga ham yuboriladi.", reply_markup=main_kb(ADMIN_ID))
+        audit("room_watch_start", ADMIN_ID, details=room_code)
+    elif data_str.startswith("adm_tog_"):
         key = data_str.replace("adm_tog_", "")
+        if key == "force_sub" and not REQUIRED_CHANNEL and not SETTINGS["force_sub"]:
+            bot.answer_callback_query(call.id, "Avval kanalni o'rnating!", show_alert=True)
+            return
         SETTINGS[key] = not SETTINGS[key]
         bot.answer_callback_query(call.id, f"{key} -> {'YOQILDI ✅' if SETTINGS[key] else 'OCHIRILDI ❌'}")
         bot.edit_message_reply_markup(ADMIN_ID, call.message.message_id, reply_markup=admin_panel_kb())
+    elif data_str == "adm_rooms":
+        if not ROOMS:
+            bot.send_message(ADMIN_ID, "🏠 Hozir faol xonalar yo'q.")
+        else:
+            kb = types.InlineKeyboardMarkup(row_width=1)
+            for room_code, room_data in list(ROOMS.items())[:50]:
+                state = "🎮 O'yinda" if room_data.get("started") else "⏳ Kutmoqda"
+                kb.add(types.InlineKeyboardButton(f"{room_code} | {state} | {len(room_data.get('players', {}))} o'yinchi", callback_data=f"adm_room_{room_code}"))
+            bot.send_message(ADMIN_ID, "🏠 <b>FAOL XONALAR</b> — boshqarish uchun tanlang:", reply_markup=kb)
+    elif data_str.startswith("adm_room_"):
+        room_code = data_str.replace("adm_room_", "", 1)
+        room_data = ROOMS.get(room_code)
+        if not room_data:
+            bot.answer_callback_query(call.id, "Xona topilmadi.", show_alert=True)
+            return
+        player_lines = []
+        for pid, pl in room_data.get("players", {}).items():
+            player_name = html.escape(pl.get("name", "Oyinchi"))
+            player_kind = "AI" if pl.get("is_ai") else str(pid)
+            player_state = "tirik" if pl.get("alive") else "kuzatuvchi"
+            player_lines.append(f"• {player_name} — {player_kind} — {player_state}")
+        players_text = "\n".join(player_lines) or "O'yinchi yo'q"
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for pid, pl in room_data.get("players", {}).items():
+            if not pl.get("is_ai"):
+                if pid != ADMIN_ID:
+                    kb.add(types.InlineKeyboardButton(f"🚫 {pl.get('name', 'Oyinchi')} ni chiqarish", callback_data=f"adm_kick_{room_code}_{pid}"))
+        if room_data.get("voting_active"):
+            kb.add(types.InlineKeyboardButton("⏹ Ovoz berishni bekor qilish", callback_data=f"adm_stopvote_{room_code}"))
+        kb.add(types.InlineKeyboardButton("🔎 Nazorat rejimida kirish", callback_data=f"adm_watch_{room_code}"))
+        kb.add(types.InlineKeyboardButton("🗑 Xonani yopish", callback_data=f"adm_close_{room_code}"))
+        room_state = "o'yinda" if room_data.get("started") else "kutmoqda"
+        bot.send_message(ADMIN_ID, f"🏠 <b>{room_code}-XONA</b>\nHolat: {room_state}\nBoshlovchi: <code>{room_data.get('host')}</code>\nTomoshabinlar: {len(room_data.get('spectators', {}))}\n\n{players_text}", reply_markup=kb)
+    elif data_str.startswith("adm_kick_"):
+        parts = data_str.split("_")
+        if len(parts) < 4:
+            bot.answer_callback_query(call.id, "Noto'g'ri so'rov.", show_alert=True)
+            return
+        room_code, target_id = parts[2], int(parts[3])
+        player = remove_room_player(room_code, target_id, "general_kick")
+        if player:
+            try:
+                bot.send_message(target_id, f"🚫 Siz {room_code}-xonadan GENERAL tomonidan chiqarildingiz.", reply_markup=main_kb(target_id))
+            except Exception:
+                pass
+            bot.answer_callback_query(call.id, "O'yinchi chiqarildi.")
+            audit("room_kick", ADMIN_ID, target_id, f"xona={room_code}")
+        else:
+            bot.answer_callback_query(call.id, "O'yinchi topilmadi.", show_alert=True)
+    elif data_str.startswith("adm_stopvote_"):
+        room_code = data_str.replace("adm_stopvote_", "", 1)
+        room_data = ROOMS.get(room_code)
+        if room_data:
+            room_data["voting_active"] = False
+            room_data["votes"] = {}
+            room_data["last_chance_candidate"] = None
+            room_data["last_chance_round"] = False
+            broadcast_room(room_code, "⏹ <b>Ovoz berish administrator tomonidan bekor qilindi.</b>")
+            bot.answer_callback_query(call.id, "Ovoz berish bekor qilindi.")
+            save_state()
+        else:
+            bot.answer_callback_query(call.id, "Xona topilmadi.", show_alert=True)
+    elif data_str.startswith("adm_close_"):
+        room_code = data_str.replace("adm_close_", "", 1)
+        room_data = ROOMS.pop(room_code, None)
+        if room_data:
+            archive_room(room_code, room_data, "general_closed")
+            for admin_id, watched in list(ADMIN_WATCH_ROOM.items()):
+                if watched == room_code: ADMIN_WATCH_ROOM.pop(admin_id, None)
+            for pid in list(room_data.get("players", {})):
+                USER_ROOM.pop(pid, None)
+                if not room_data["players"][pid].get("is_ai"):
+                    try: bot.send_message(pid, f"🛑 {room_code}-xona administrator tomonidan yopildi.", reply_markup=main_kb(pid))
+                    except Exception: pass
+            for sid in list(room_data.get("spectators", {})):
+                SPECTATOR_ROOM.pop(sid, None)
+                try: bot.send_message(sid, "🛑 Tomosha qilayotgan xonangiz administrator tomonidan yopildi.", reply_markup=main_kb(sid))
+                except Exception: pass
+            if room_data.get("group_id"):
+                GROUP_ROOM.pop(room_data["group_id"], None)
+            bot.answer_callback_query(call.id, "Xona yopildi.")
+            audit("room_close", ADMIN_ID, details=room_code)
+            bot.send_message(ADMIN_ID, f"✅ {room_code}-xona yopildi.")
+        else:
+            bot.answer_callback_query(call.id, "Xona topilmadi.", show_alert=True)
+        save_state()
+    elif data_str == "adm_antimatlog":
+        if not ANTIMAT_HISTORY:
+            bot.send_message(ADMIN_ID, "🤬 Antimat tarixi hozircha bo'sh.")
+        else:
+            lines = ["🤬 <b>ANTIMAT TARIXI — SO'NGGI 20 HODISA</b>\n"]
+            for item in ANTIMAT_HISTORY[-20:]:
+                lines.append(f"🕒 {item.get('time')} | {html.escape(item.get('action', ''))}\n👤 {html.escape(item.get('name', ''))} (<code>{item.get('uid')}</code>)\n💬 {html.escape(item.get('text', '')[:180])}")
+            bot.send_message(ADMIN_ID, "\n\n".join(lines))
     elif data_str == "adm_stats":
         bot.send_message(
             ADMIN_ID,
@@ -1495,11 +2523,228 @@ def cb_admin_actions(call):
         msg = bot.send_message(ADMIN_ID, "📢 Hamma foydalanuvchilarga yuboriladigan xabarni yozing:")
         bot.register_next_step_handler(msg, step_admin_broadcast)
     elif data_str == "adm_setchan":
-        msg = bot.send_message(ADMIN_ID, "📢 Majburiy obuna kanalini kiriting (masalan: @kanal_nomi):")
+        ADMIN_INPUT_STATE[ADMIN_ID] = "set_channel"
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("✖️ Bekor qilish", callback_data="adm_cancelchan"))
+        msg = bot.send_message(ADMIN_ID, "📢 Majburiy obuna kanalini kiriting (masalan: @kanal_nomi yoki -100...):\n\nBot kanalga administrator qilib qo'shilgan bo'lishi kerak.", reply_markup=kb)
         bot.register_next_step_handler(msg, step_admin_setchan)
+    elif data_str == "adm_cancelchan":
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None)
+        bot.answer_callback_query(call.id, "Kanal o'rnatish bekor qilindi.")
+        bot.send_message(ADMIN_ID, "✖️ Kanal o'rnatish jarayoni bekor qilindi.", reply_markup=admin_panel_kb())
+    elif data_str == "adm_removechan":
+        REQUIRED_CHANNEL = ""
+        SETTINGS["force_sub"] = False
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None)
+        bot.answer_callback_query(call.id, "O'rnatilgan kanal bekor qilindi.")
+        bot.send_message(ADMIN_ID, "🗑 <b>Majburiy obuna kanali olib tashlandi.</b> Majburiy obuna ham o'chirildi.", reply_markup=admin_panel_kb())
+    elif data_str == "adm_ban":
+        msg = bot.send_message(ADMIN_ID, "⛔ Bloklanadigan foydalanuvchi ID raqamini kiriting:")
+        bot.register_next_step_handler(msg, step_admin_ban)
     elif data_str == "adm_unban":
         msg = bot.send_message(ADMIN_ID, "🔓 Blokdan chiqariladigan foydalanuvchi ID raqamini kiriting:")
         bot.register_next_step_handler(msg, step_admin_unban)
+
+def step_admin_staff_add(message):
+    try:
+        left, right = (message.text or "").split("|", 1)
+        target = int(left.strip())
+        allowed = {"rooms_view", "rooms_kick", "stats_view", "reports_view", "user_ban", "user_unban", "broadcast"}
+        perms = {k.strip(): True for k in right.split(",") if k.strip() in allowed}
+        if target == ADMIN_ID:
+            raise ValueError("GENERAL ID'sini staff qilib tayinlab bo'lmaydi")
+        ADMIN_PERMISSIONS[target] = perms
+        audit("staff_assign", ADMIN_ID, target, ",".join(perms))
+        bot.send_message(ADMIN_ID, f"✅ <code>{target}</code> administrator qilib tayinlandi. Ruxsatlar: {', '.join(perms) or 'yo‘q'}")
+    except Exception as exc:
+        bot.send_message(ADMIN_ID, f"❌ Format xato. Qayta urinib ko'ring. ({html.escape(str(exc))})")
+
+def step_admin_staff_remove(message):
+    try:
+        target = int((message.text or "").strip())
+        ADMIN_PERMISSIONS.pop(target, None)
+        audit("staff_revoke", ADMIN_ID, target, "barcha vakolatlar bekor qilindi")
+        bot.send_message(ADMIN_ID, f"✅ <code>{target}</code> administrator vakolatlari bekor qilindi.")
+    except Exception:
+        bot.send_message(ADMIN_ID, "❌ Telegram ID noto'g'ri.")
+
+def step_admin_bonus(message):
+    try:
+        parts = [x.strip() for x in (message.text or "").split("|")]
+        if len(parts) != 4: raise ValueError("4 ta maydon kerak")
+        target, kind, amount, action = int(parts[0]), parts[1], int(parts[2]), parts[3].lower()
+        numeric = {"coins", "wheel_spins", "rerolls", "protection", "mystery_boxes"}
+        unlimited = {"unlimited_wheel": "wheel", "unlimited_reroll": "reroll", "unlimited_special": "special", "unlimited_protection": "protection", "unlimited_mystery_box": "mystery_box"}
+        if kind not in numeric | set(unlimited) | {"premium_days"} or amount <= 0 or action not in {"give", "revoke"}:
+            raise ValueError("bonus turi, miqdor yoki amal noto'g'ri")
+        user = get_user(target)
+        if kind in numeric:
+            before = int(user.get(kind, 0))
+            if action == "give":
+                user[kind] = before + amount
+                changed = amount
+            else:
+                changed = min(before, amount)
+                user[kind] = before - changed
+            result = f"{kind}: {changed}; yangi_qoldiq={user[kind]}"
+            balance = str(user[kind])
+        elif kind in unlimited:
+            feature = unlimited[kind]
+            rights = user.setdefault("unlimited_features", set())
+            if action == "give": rights.add(feature)
+            else: rights.discard(feature)
+            result = f"cheksiz_{feature}={action}"
+            balance = "Cheksiz" if feature in rights else "Oddiy limit"
+        else:  # premium_days
+            now = datetime.now()
+            raw = user.get("premium_until")
+            try: current = datetime.fromisoformat(raw) if raw else now
+            except Exception: current = now
+            if current < now: current = now
+            updated = current + timedelta(days=amount) if action == "give" else current - timedelta(days=amount)
+            if updated <= now: user["premium_until"] = None
+            else: user["premium_until"] = updated.isoformat()
+            result = f"premium_days_{action}={amount}"
+            balance = user.get("premium_until") or "Premium faol emas"
+        audit(f"bonus_{action}", ADMIN_ID, target, result)
+        bot.send_message(ADMIN_ID, f"✅ {target} foydalanuvchisi uchun {kind}: {action} bajarildi.\nHozirgi holat: {balance}")
+        try: bot.send_message(target, f"🎁 Sizning {kind} bonus huquqingiz yangilandi.\nHozirgi holat: {balance}")
+        except Exception: pass
+    except Exception as exc:
+        bot.send_message(ADMIN_ID, f"❌ Bonus formati xato: {html.escape(str(exc))}\nMisol: <code>123456789 | coins | 500 | give</code>")
+
+def btn_staff_panel(message):
+    uid = message.from_user.id
+    perms = ADMIN_PERMISSIONS.get(uid, {})
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if perms.get("rooms_view"): kb.add(types.InlineKeyboardButton("🏠 Xonalarni ko'rish", callback_data="staff_rooms"))
+    if perms.get("rooms_kick"): kb.add(types.InlineKeyboardButton("🚫 Xonadan o'yinchi chiqarish", callback_data="staff_rooms_kick"))
+    if perms.get("user_ban"): kb.add(types.InlineKeyboardButton("⛔ Foydalanuvchini bloklash", callback_data="staff_user_ban"))
+    if perms.get("user_unban"): kb.add(types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data="staff_user_unban"))
+    if perms.get("stats_view"): kb.add(types.InlineKeyboardButton("📊 Statistika", callback_data="staff_stats"))
+    if perms.get("reports_view"): kb.add(types.InlineKeyboardButton("🤬 Antimat tarixini ko'rish", callback_data="staff_reports"))
+    if perms.get("broadcast"): kb.add(types.InlineKeyboardButton("📢 Xabar yuborish", callback_data="staff_broadcast"))
+    bot.send_message(uid, "🛡️ <b>XODIM PANELI</b>\nSizga faqat biriktirilgan vazifalar ko'rsatiladi.", reply_markup=kb)
+
+@bot.message_handler(func=lambda m: m.text == "🛡️ Xodim paneli")
+def staff_panel_entry(message):
+    if message.from_user.id in ADMIN_PERMISSIONS:
+        btn_staff_panel(message)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("staff_"))
+def staff_actions(call):
+    uid = call.from_user.id
+    perms = ADMIN_PERMISSIONS.get(uid, {})
+    action = call.data[6:]
+    if action == "rooms":
+        if not perms.get("rooms_view"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        lines = [f"🏠 {code} — {len(room.get('players', {}))}/50 — {'oʼyinda' if room.get('started') else 'kutmoqda'}" for code, room in ROOMS.items()]
+        bot.send_message(uid, "\n".join(lines) if lines else "Faol xonalar yo'q.")
+    elif action == "rooms_kick":
+        if not perms.get("rooms_kick"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for code, room in ROOMS.items():
+            kb.add(types.InlineKeyboardButton(f"{code} · {len(room.get('players', {}))}/50", callback_data=f"staff_room_{code}"))
+        bot.send_message(uid, "Xonani tanlang:", reply_markup=kb)
+    elif action.startswith("room_"):
+        if not perms.get("rooms_kick"):
+            bot.answer_callback_query(call.id, "Ruxsat yo'q.", show_alert=True); return
+        code = action[5:]
+        room = ROOMS.get(code)
+        if not room:
+            bot.answer_callback_query(call.id, "Xona topilmadi.", show_alert=True); return
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for pid, pl in room.get("players", {}).items():
+            if not pl.get("is_ai") and pid != ADMIN_ID:
+                kb.add(types.InlineKeyboardButton(f"🚫 {pl.get('name', 'Oyinchi')}", callback_data=f"staff_kick_{code}_{pid}"))
+        bot.send_message(uid, f"{code}-xonadan chiqariladigan o'yinchini tanlang:", reply_markup=kb)
+    elif action.startswith("kick_"):
+        if not perms.get("rooms_kick"):
+            bot.answer_callback_query(call.id, "Ruxsat yo'q.", show_alert=True); return
+        parts = action.split("_")
+        if len(parts) < 3:
+            bot.answer_callback_query(call.id, "So'rov xato.", show_alert=True); return
+        code, target = parts[1], int(parts[2])
+        player = remove_room_player(code, target, "staff_kick")
+        if not player:
+            bot.answer_callback_query(call.id, "O'yinchi topilmadi.", show_alert=True); return
+        try: bot.send_message(target, f"🚫 Siz {code}-xonadan moderator tomonidan chiqarildingiz.", reply_markup=main_kb(target))
+        except Exception: pass
+        audit("staff_room_kick", uid, target, f"xona={code}")
+        bot.answer_callback_query(call.id, "O'yinchi chiqarildi.")
+    elif action == "user_ban":
+        if not perms.get("user_ban"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        msg = bot.send_message(uid, "Bloklanadigan foydalanuvchining Telegram ID raqamini yuboring:")
+        bot.register_next_step_handler(msg, lambda m: step_staff_ban(m, uid))
+    elif action == "user_unban":
+        if not perms.get("user_unban"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        msg = bot.send_message(uid, "Blokdan chiqariladigan foydalanuvchining Telegram ID raqamini yuboring:")
+        bot.register_next_step_handler(msg, lambda m: step_staff_unban(m, uid))
+    elif action == "stats":
+        if not perms.get("stats_view"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        bot.send_message(uid, f"📊 Foydalanuvchilar: {len(USERS)}\nXonalar: {len(ROOMS)}")
+    elif action == "reports":
+        if not perms.get("reports_view"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        lines = [f"{x.get('time')} — {x.get('name')} ({x.get('uid')}): {x.get('action')}" for x in ANTIMAT_HISTORY[-15:]]
+        bot.send_message(uid, "\n".join(lines) if lines else "Tarix bo'sh.")
+    elif action == "broadcast":
+        if not perms.get("broadcast"):
+            bot.answer_callback_query(call.id, "Bu vazifa sizga berilmagan.", show_alert=True); return
+        msg = bot.send_message(uid, "Yuboriladigan xabar matnini kiriting:")
+        bot.register_next_step_handler(msg, lambda m: staff_broadcast_step(m, uid))
+    bot.answer_callback_query(call.id)
+
+def step_staff_ban(message, actor_id):
+    if not ADMIN_PERMISSIONS.get(actor_id, {}).get("user_ban"):
+        return
+    try:
+        target = int((message.text or "").strip())
+        if target == ADMIN_ID:
+            bot.send_message(actor_id, "GENERAL bloklanmaydi."); return
+        BANNED_USERS.add(target)
+        active_code = USER_ROOM.get(target)
+        if active_code and active_code in ROOMS: remove_room_player(active_code, target, "staff_ban")
+        audit("staff_user_ban", actor_id, target, "xodim tomonidan bloklandi")
+        try: bot.send_message(target, "⛔ Siz Bunker botidan bloklandingiz.")
+        except Exception: pass
+        bot.send_message(actor_id, f"⛔ {target} bloklandi.")
+    except Exception:
+        bot.send_message(actor_id, "ID noto'g'ri.")
+
+def step_staff_unban(message, actor_id):
+    if not ADMIN_PERMISSIONS.get(actor_id, {}).get("user_unban"):
+        return
+    try:
+        target = int((message.text or "").strip())
+        BANNED_USERS.discard(target)
+        if target in USERS: USERS[target]["warnings"] = 0
+        audit("staff_user_unban", actor_id, target, "xodim tomonidan blokdan chiqarildi")
+        bot.send_message(actor_id, f"🔓 {target} blokdan chiqarildi.")
+    except Exception:
+        bot.send_message(actor_id, "ID noto'g'ri.")
+
+def staff_broadcast_step(message, actor_id):
+    if not ADMIN_PERMISSIONS.get(actor_id, {}).get("broadcast"):
+        return
+    sent = 0
+    for target in list(USERS.keys()):
+        try: bot.send_message(target, f"📢 <b>ADMIN XABARI:</b>\n\n{html.escape(message.text or '')}"); sent += 1
+        except Exception: pass
+    audit("staff_broadcast", actor_id, details=f"sent={sent}")
+    bot.send_message(actor_id, f"Yuborildi: {sent} ta foydalanuvchi.")
+
+@bot.message_handler(func=lambda m: m.text == "🚪 Nazoratdan chiqish" and m.from_user.id == ADMIN_ID)
+def admin_stop_watch(message):
+    old = ADMIN_WATCH_ROOM.pop(ADMIN_ID, None)
+    if old: audit("room_watch_stop", ADMIN_ID, details=old)
+    bot.send_message(ADMIN_ID, "🔎 Nazorat rejimidan chiqdingiz." if old else "Hozir nazorat rejimi yoqilmagan.", reply_markup=main_kb(ADMIN_ID))
+
 
 def step_admin_broadcast(message):
     sent = 0
@@ -1513,15 +2758,53 @@ def step_admin_broadcast(message):
 
 def step_admin_setchan(message):
     global REQUIRED_CHANNEL
-    REQUIRED_CHANNEL = (message.text or "").strip()
-    bot.send_message(ADMIN_ID, f"✅ Majburiy obuna kanali saqlandi: <b>{REQUIRED_CHANNEL}</b>")
+    if ADMIN_INPUT_STATE.get(ADMIN_ID) != "set_channel":
+        return
+    channel = (message.text or "").strip()
+    if not (channel.startswith("@") or channel.startswith("-100")):
+        prompt = bot.send_message(ADMIN_ID, "❌ Kanal formati noto'g'ri. @kanal_nomi yoki -100... ko'rinishida yuboring. Qayta kiriting:")
+        bot.register_next_step_handler(prompt, step_admin_setchan)
+        return
+    try:
+        chat = bot.get_chat(channel)
+        me = bot.get_me()
+        bot_member = bot.get_chat_member(chat.id, me.id)
+        if bot_member.status not in ["administrator", "creator"]:
+            bot.send_message(ADMIN_ID, "⚠️ Bot bu kanalda administrator emas. Avval botni kanalga administrator qilib qo'shing, keyin qayta urinib ko'ring.", reply_markup=admin_panel_kb())
+            ADMIN_INPUT_STATE.pop(ADMIN_ID, None)
+            return
+        REQUIRED_CHANNEL = channel
+        SETTINGS["force_sub"] = True
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None)
+        bot.send_message(ADMIN_ID, f"✅ <b>Kanal muvaffaqiyatli o'rnatildi:</b> {chat.title} ({channel})\nMajburiy obuna yoqildi.", reply_markup=admin_panel_kb())
+    except Exception:
+        prompt = bot.send_message(ADMIN_ID, "❌ Kanal topilmadi yoki bot kanalni tekshira olmayapti. Kanal manzilini tekshirib, botni administrator qiling va qayta kiriting:")
+        bot.register_next_step_handler(prompt, step_admin_setchan)
+
+def step_admin_ban(message):
+    try:
+        tid = int((message.text or "").strip())
+        if tid == ADMIN_ID:
+            bot.send_message(ADMIN_ID, "GENERAL hisobini bloklab bo'lmaydi."); return
+        BANNED_USERS.add(tid)
+        code = USER_ROOM.get(tid)
+        if code and code in ROOMS:
+            remove_room_player(code, tid, "general_ban")
+        audit("user_ban", ADMIN_ID, tid, "GENERAL tomonidan bloklandi")
+        try: bot.send_message(tid, "⛔ Siz Bunker botidan bloklandingiz.")
+        except Exception: pass
+        bot.send_message(ADMIN_ID, f"⛔ <code>{tid}</code> bloklandi.")
+    except Exception:
+        bot.send_message(ADMIN_ID, "❌ Noto'g'ri ID.")
 
 def step_admin_unban(message):
     try:
         tid = int((message.text or "").strip())
+        was_banned = tid in BANNED_USERS
         BANNED_USERS.discard(tid)
         if tid in USERS:
             USERS[tid]["warnings"] = 0
+        audit("user_unban", ADMIN_ID, tid, f"oldin_bloklangan={was_banned}")
         bot.send_message(ADMIN_ID, f"✅ <code>{tid}</code> blokdan chiqarildi!")
     except Exception:
         bot.send_message(ADMIN_ID, "❌ Noto'g'ri ID kiritildi.")
@@ -1531,21 +2814,47 @@ def step_admin_unban(message):
 def handle_all_messages(message):
     uid = message.from_user.id
     if is_banned(uid):
+        if message.chat.type != "private":
+            try:
+                bot.delete_message(message.chat.id, message.message_id)
+            except Exception:
+                pass
         return
     if handle_antimat(message):
         return
 
-    if message.chat.type == "private" and SETTINGS["chat"]:
+    if message.chat.type == "private":
         code = USER_ROOM.get(uid)
-        if code and code in ROOMS:
+        if code and code in ROOMS and feature_is_enabled(ROOMS[code], "chat"):
             p = ROOMS[code]["players"].get(uid)
             if p:
                 tag = "👻 [Kuzatuvchi]" if not p["alive"] else "💬"
-                broadcast_room(code, f"{tag} <b>{p['name']}:</b> {message.text}", exclude_uid=uid)
+                broadcast_room(code, f"{tag} <b>{html.escape(p['name'])}:</b> {html.escape(message.text or '')}", exclude_uid=uid)
+        else:
+            code = SPECTATOR_ROOM.get(uid)
+            if code and code in ROOMS and feature_is_enabled(ROOMS[code], "chat"):
+                name = ROOMS[code].get("spectators", {}).get(uid, "Tomoshabin")
+                broadcast_room(code, f"👁️ <b>[Tomoshabin] {html.escape(name)}:</b> {html.escape(message.text or '')}", exclude_uid=uid)
 
 # ==================== ISHGA TUSHIRISH ====================
 if __name__ == "__main__":
     if not TOKEN:
         raise ValueError("BOT_TOKEN topilmadi! Render Environment bo'limiga BOT_TOKEN ni kiriting.")
+    load_state()
+    create_backup()
+    threading.Thread(target=persistence_worker, daemon=True).start()
+    threading.Thread(target=backup_worker, daemon=True).start()
+    # Tiklangan o'yinlarda navbatni davom ettirish.
+    for restored_code, restored_room in list(ROOMS.items()):
+        if restored_room.get("started") and restored_room.get("turn_order") and not restored_room.get("voting_active"):
+            threading.Thread(target=process_turns, args=(restored_code,), daemon=True).start()
+        if restored_room.get("voting_active"):
+            threading.Thread(target=vote_timeout_worker, args=(restored_code,), daemon=True).start()
+        elif restored_room.get("last_chance_round"):
+            def resume_last_chance(c=restored_code, r=restored_room):
+                remaining = max(0, r.get("last_chance_deadline", 0) - time.time())
+                time.sleep(remaining)
+                start_last_chance_vote(c)
+            threading.Thread(target=resume_last_chance, daemon=True).start()
     threading.Thread(target=run_web, daemon=True).start()
     bot.infinity_polling(skip_pending=True)
