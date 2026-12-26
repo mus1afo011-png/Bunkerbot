@@ -202,6 +202,13 @@ def create_backup():
     except Exception as exc:
         print(f"[BACKUP ERROR] {exc}")
 
+def persistence_worker():
+    """Bot holatini muntazam SQLite bazasiga saqlab boradi."""
+    while True:
+        time.sleep(30)
+        save_state()
+
+
 def backup_worker():
     while True:
         time.sleep(24 * 60 * 60)
