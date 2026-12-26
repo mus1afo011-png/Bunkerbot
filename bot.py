@@ -72,6 +72,11 @@ SETTINGS = {
     "force_sub": False,     # Majburiy obuna
     "maintenance": False    # Texnik ishlar rejimi
 }
+SETTINGS.setdefault("daily_tasks_enabled", True)
+SETTINGS.setdefault("daily_task_reward_coins", 10)
+SETTINGS.setdefault("daily_task_goals", {"play": 3, "reveal": 8, "vote": 5})
+SETTINGS.setdefault("market_enabled", True)
+SETTINGS.setdefault("market_prices", {"wheel_spins": 100, "rerolls": 150, "protection": 200, "mystery_boxes": 250})
 REQUIRED_CHANNEL = ""       # Masalan: @bunker_uz
 
 # ==================== MA'LUMOTLARNI SAQLASH VA KUNLIK TOPSHIRIQLAR ====================
@@ -126,6 +131,13 @@ def _apply_state(data):
     USERS.update(data.get("USERS", {}))
     BANNED_USERS.update(data.get("BANNED_USERS", set()))
     SETTINGS.update(data.get("SETTINGS", {}))
+    # Old release defaults: upgrade them to the newly requested harder daily trials.
+    if SETTINGS.get("daily_task_reward_coins") == 150:
+        SETTINGS["daily_task_reward_coins"] = 10
+    if SETTINGS.get("daily_task_goals") == {"play": 2, "reveal": 4, "vote": 2}:
+        SETTINGS["daily_task_goals"] = {"play": 3, "reveal": 8, "vote": 5}
+    SETTINGS.setdefault("market_enabled", True)
+    SETTINGS.setdefault("market_prices", {"wheel_spins": 100, "rerolls": 150, "protection": 200, "mystery_boxes": 250})
     SETTINGS.setdefault("protection", True)
     SETTINGS.setdefault("mystery_box", True)
     REQUIRED_CHANNEL = data.get("REQUIRED_CHANNEL", "")
@@ -300,42 +312,45 @@ def ensure_daily_tasks(user):
     today = date.today().isoformat()
     daily = user.setdefault("daily_tasks", {})
     if daily.get("date") != today:
-        user["daily_tasks"] = {
-            "date": today,
-            "progress": {"play": 0, "reveal": 0, "vote": 0},
-            "claimed": False
-        }
-    return user["daily_tasks"]
+        daily = {"date": today, "progress": {"play": 0, "reveal": 0, "vote": 0}, "claimed": False}
+        user["daily_tasks"] = daily
+    daily.setdefault("progress", {"play": 0, "reveal": 0, "vote": 0})
+    daily.setdefault("claimed", False)
+    return daily
 
 def daily_task_progress(uid, task, amount=1):
     user = USERS.get(uid)
-    if not user:
+    if not user or not SETTINGS.get("daily_tasks_enabled", True):
         return
     daily = ensure_daily_tasks(user)
     if daily.get("claimed"):
         return
     progress = daily["progress"]
     progress[task] = progress.get(task, 0) + amount
-    if progress.get("play", 0) >= 1 and progress.get("reveal", 0) >= 2 and progress.get("vote", 0) >= 1:
+    goals = SETTINGS.get("daily_task_goals", {"play": 3, "reveal": 8, "vote": 5})
+    if all(progress.get(k, 0) >= goals.get(k, 1) for k in ("play", "reveal", "vote")):
         daily["claimed"] = True
-        user["wheel_spins"] = user.get("wheel_spins", 0) + 1
+        reward = max(0, int(SETTINGS.get("daily_task_reward_coins", 10)))
+        user["coins"] = user.get("coins", 0) + reward
         try:
-            bot.send_message(uid, "🎯 <b>KUNLIK TOPSHIRIQLAR BAJARILDI!</b>\nSizga 1 ta Omad Barabani berildi. 🎰")
+            bot.send_message(uid, f"🎯 <b>KUNLIK TOPSHIRIQLAR BAJARILDI!</b>\nSizga 🪙 <b>{reward} tanga</b> berildi!")
         except Exception:
             pass
+        save_state()
 
 def daily_tasks_text(uid):
     user = get_user(uid)
+    if not SETTINGS.get("daily_tasks_enabled", True):
+        return "🎯 <b>KUNLIK TOPSHIRIQLAR</b>\n\nHozircha administrator tomonidan o‘chirib qo‘yilgan."
     daily = ensure_daily_tasks(user)
     pr = daily["progress"]
-    status = lambda key, goal: "✅" if pr.get(key, 0) >= goal else f"{pr.get(key, 0)}/{goal}"
-    reward = "🎁 Mukofot olindi" if daily.get("claimed") else "🎁 Mukofot: 1 ta Omad Barabani"
-    return (
-        "🎯 <b>KUNLIK TOPSHIRIQLAR</b>\n\n"
-        f"1. Bitta o'yinda qatnashing: <b>{status('play', 1)}</b>\n"
-        f"2. Ikkita kartangizni oching: <b>{status('reveal', 2)}</b>\n"
-        f"3. Bir marta ovoz bering: <b>{status('vote', 1)}</b>\n\n{reward}"
-    )
+    goals = SETTINGS.get("daily_task_goals", {"play": 3, "reveal": 8, "vote": 5})
+    status = lambda key: "✅" if pr.get(key, 0) >= goals.get(key, 1) else f"{pr.get(key, 0)}/{goals.get(key, 1)}"
+    reward = "🎁 Mukofot olindi" if daily.get("claimed") else f"🎁 Mukofot: {SETTINGS.get('daily_task_reward_coins', 150)} tanga"
+    return ("🎯 <b>KUNLIK SINOVLAR</b>\n\n"
+        f"1. Kamida {goals.get('play', 3)} ta o‘yinda ishtirok eting: <b>{status('play')}</b>\n"
+        f"2. O‘yin davomida {goals.get('reveal', 8)} ta kartani oching: <b>{status('reveal')}</b>\n"
+        f"3. {goals.get('vote', 5)} marta ovoz berishda qatnashing: <b>{status('vote')}</b>\n\n{reward}\n\n<i>Uchala sinovni ham bugun yakunlang.</i>")
 
 # ==================== HARBIY UNVONLAR (17 BOSQICH) ====================
 RANKS = [
@@ -624,6 +639,8 @@ def get_user(uid, name="O'yinchi"):
             USERS[uid]["name"] = name
         USERS[uid].setdefault("daily_tasks", {})
     USERS[uid].setdefault("coins", 0)
+    USERS[uid].setdefault("wheel_spins", 0)
+    USERS[uid].setdefault("rerolls", 0)
     USERS[uid].setdefault("protection", 0)
     USERS[uid].setdefault("mystery_boxes", 0)
     USERS[uid].setdefault("premium_until", None)
@@ -986,7 +1003,7 @@ def main_kb(uid):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     if uid in SPECTATOR_ROOM and SPECTATOR_ROOM[uid] in ROOMS:
         kb.add("👁️ Tomoshabin holati", "🚪 Tomoshabinlikdan chiqish")
-        kb.add("🎯 Kunlik topshiriqlar")
+        kb.add("🎯 Kunlik topshiriqlar", "🛒 Bozor")
         if uid == ADMIN_ID: kb.add("👑 GENERAL panel", "🚪 Nazoratdan chiqish")
         elif uid in ADMIN_PERMISSIONS: kb.add("🛡️ Xodim paneli")
         return kb
@@ -995,6 +1012,7 @@ def main_kb(uid):
         room = ROOMS[code]
         is_host = (room["host"] == uid)
         kb.add("🎯 Kunlik topshiriqlar", "👤 Mening profilim")
+        kb.add("🛒 Bozor")
         if not room["started"]:
             if is_host:
                 kb.add("⚙️ Xona sozlamalari")
@@ -1031,6 +1049,7 @@ def main_kb(uid):
     else:
         kb.add("➕ Xona yaratish", "🔑 Kod bilan kirish")
         kb.add("👁️ Tomoshabin bo'lish", "🎯 Kunlik topshiriqlar")
+        kb.add("🛒 Bozor")
         if feature_is_enabled({}, "random_room"):
             kb.add("🎲 Tasodifiy xona")
         kb.add("👤 Mening profilim", "🏆 Top 10 reyting")
@@ -1998,18 +2017,15 @@ def cb_spin_wheel(call):
         return
     if not has_unlimited(uid, "wheel"): u["wheel_spins"] -= 1
     prizes = [
-        ("win", "🏆 +1 G'alaba ochkosi qo'shildi!"),
-        ("reroll", "🔄 +1 ta Kartani almashtirish huquqi berildi!"),
-        ("spin", "🎰 Yana +1 ta bepul Omad Barabani tushdi!"),
-        ("empty", "💨 Afsus, bu safar bo'sh katak tushdi!")
+        ("coins", 50, "🪙 50 tanga"), ("coins", 100, "🪙 100 tanga"),
+        ("coins", 200, "🪙 200 tanga"), ("rerolls", 1, "🔄 1 ta karta almashtirish"),
+        ("protection", 1, "🛡️ 1 ta himoya"), ("mystery_boxes", 1, "🎁 1 ta sirli quti"),
+        ("wheel_spins", 1, "🎰 Yana 1 ta aylantirish"), ("empty", 0, "💨 Bu safar sovrin chiqmadi")
     ]
-    code_p, desc = random.choice(prizes)
-    if code_p == "win":
-        u["wins"] += 1
-    elif code_p == "reroll":
-        u["rerolls"] += 1
-    elif code_p == "spin":
-        u["wheel_spins"] += 1
+    code_p, amount, desc = random.choice(prizes)
+    if code_p != "empty":
+        u[code_p] = u.get(code_p, 0) + amount
+    save_state()
     bot.answer_callback_query(call.id, "Baraban aylandi!")
     bot.send_message(uid, f"🎰 <b>OMAD BARABANI NATIJASI:</b>\n\n{desc}")
 
@@ -2044,10 +2060,14 @@ def cb_open_mystery_box(call):
     if not has_unlimited(uid, "mystery_box"):
         user["mystery_boxes"] -= 1
     prizes = [
-        ("coins", random.randint(50, 200), "🪙 tangalar"),
+        ("coins", random.randint(50, 150), "🪙 tangalar"),
+        ("coins", random.randint(200, 400), "🪙 katta tanga mukofoti"),
         ("wheel_spins", 1, "🎰 omad barabani"),
+        ("wheel_spins", 2, "🎰 2 ta omad barabani"),
         ("rerolls", 1, "🔄 karta almashtirish"),
+        ("rerolls", 2, "🔄 2 ta karta almashtirish"),
         ("protection", 1, "🛡️ himoya"),
+        ("mystery_boxes", 1, "🎁 yana bir sirli quti"),
         ("empty", 0, "💨 bo'sh quti")
     ]
     kind, amount, label = random.choice(prizes)
@@ -2098,6 +2118,49 @@ def btn_rules(message):
         "5️⃣ Oxirida bunkerga kirgan g'oliblarga Harbiy unvon va Rasmiy Sertifikat beriladi!"
     )
     bot.send_message(message.from_user.id, text)
+
+SHOP_ITEMS = {
+    "wheel_spins": {"title": "🎰 Omad barabani aylantirish", "price_key": "wheel_spins", "field": "wheel_spins"},
+    "rerolls": {"title": "🔄 Kartani almashtirish", "price_key": "rerolls", "field": "rerolls"},
+    "protection": {"title": "🛡️ Himoya kartasi", "price_key": "protection", "field": "protection"},
+    "mystery_boxes": {"title": "🎁 Sirli quti", "price_key": "mystery_boxes", "field": "mystery_boxes"},
+}
+
+def shop_price(key):
+    defaults = {"wheel_spins": 100, "rerolls": 150, "protection": 200, "mystery_boxes": 250}
+    return max(0, int(SETTINGS.get("market_prices", {}).get(key, defaults[key])))
+
+@bot.message_handler(func=lambda m: m.text == "🛒 Bozor")
+def btn_market(message):
+    uid = message.from_user.id
+    user = get_user(uid, message.from_user.first_name or "O'yinchi")
+    if not SETTINGS.get("market_enabled", True):
+        bot.send_message(uid, "🛒 Bozor hozircha GENERAL tomonidan yopilgan.")
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for key, item in SHOP_ITEMS.items():
+        price = shop_price(key)
+        kb.add(types.InlineKeyboardButton(f"{item['title']} — {price} 🪙", callback_data=f"shop_{key}"))
+    bot.send_message(uid, f"🛒 <b>BOZOR</b>\n\nHamyoningiz: <b>{user.get('coins', 0)} 🪙</b>\nKerakli buyumni tanlang:", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("shop_"))
+def cb_market_buy(call):
+    uid = call.from_user.id
+    key = call.data[5:]
+    item = SHOP_ITEMS.get(key)
+    user = get_user(uid)
+    if not SETTINGS.get("market_enabled", True):
+        bot.answer_callback_query(call.id, "Bozor vaqtincha yopilgan.", show_alert=True); return
+    if not item:
+        bot.answer_callback_query(call.id, "Buyum topilmadi.", show_alert=True); return
+    price = shop_price(key)
+    if user.get("coins", 0) < price:
+        bot.answer_callback_query(call.id, f"Tanga yetarli emas. Kerak: {price} 🪙", show_alert=True); return
+    user["coins"] -= price
+    user[item["field"]] = user.get(item["field"], 0) + 1
+    save_state()
+    bot.answer_callback_query(call.id, "Xarid muvaffaqiyatli!")
+    bot.send_message(uid, f"✅ {item['title']} sotib olindi.\nQolgan mablag‘: <b>{user['coins']} 🪙</b>")
 
 @bot.message_handler(func=lambda m: m.text == "🎯 Kunlik topshiriqlar")
 def btn_daily_tasks(message):
@@ -2303,7 +2366,7 @@ def cb_room_settings(call):
         bot.answer_callback_query(call.id, "Faqat xona egasi sozlay oladi.", show_alert=True)
         return
     if feature_policy(feature) != "room_choice":
-        bot.answer_callback_query(call.id, "GENERAL bu funksiyani majburiy belgilagan.", show_alert=True)
+        bot.answer_callback_query(call.id, "GENERAL bu imkoniyatni majburiy belgilagan.", show_alert=True)
         return
     room.setdefault("room_settings", {})[feature] = not feature_is_enabled(room, feature)
     save_state()
@@ -2344,7 +2407,7 @@ def admin_panel_kb():
         types.InlineKeyboardButton("📢 Xabar yuborish", callback_data="adm_broadcast")
     )
     kb.add(types.InlineKeyboardButton("🏠 Xonalarni boshqarish", callback_data="adm_rooms"), types.InlineKeyboardButton("🤬 Antimat tarixi", callback_data="adm_antimatlog"))
-    kb.add(types.InlineKeyboardButton("🌐 Global ruxsatlar", callback_data="adm_policy"))
+    kb.add(types.InlineKeyboardButton("🌐 Umumiy ruxsatlar", callback_data="adm_policy"))
     kb.add(types.InlineKeyboardButton("🛡️ Xodimlarni boshqarish", callback_data="adm_staff"), types.InlineKeyboardButton("🎁 Bonuslarni boshqarish", callback_data="adm_bonus"))
     kb.add(types.InlineKeyboardButton("📚 Xona tarixi", callback_data="adm_history"), types.InlineKeyboardButton("📜 Admin harakatlari", callback_data="adm_audit"))
     channel_label = "🔄 Kanalni almashtirish" if REQUIRED_CHANNEL else "📢 Kanalni o'rnatish"
@@ -2353,6 +2416,9 @@ def admin_panel_kb():
         types.InlineKeyboardButton("⛔ Foydalanuvchini bloklash", callback_data="adm_ban")
     )
     kb.add(types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data="adm_unban"))
+    kb.add(types.InlineKeyboardButton("👥 Foydalanuvchilar ro‘yxati", callback_data="adm_users"))
+    kb.add(types.InlineKeyboardButton("🎯 Kunlik sinovlarni boshqarish", callback_data="adm_daily"))
+    kb.add(types.InlineKeyboardButton("🛒 Bozorni boshqarish", callback_data="adm_market"))
     if REQUIRED_CHANNEL:
         kb.add(types.InlineKeyboardButton("🗑 O'rnatilgan kanalni bekor qilish", callback_data="adm_removechan"))
     kb.add(types.InlineKeyboardButton("✖️ O'rnatishni bekor qilish", callback_data="adm_cancelchan"))
@@ -2373,13 +2439,101 @@ def btn_admin_panel(message):
 def cb_admin_actions(call):
     global REQUIRED_CHANNEL
     data_str = call.data
-    if data_str == "adm_policy":
+    if data_str == "adm_users" or data_str.startswith("adm_users_page_"):
+        page = int(data_str.rsplit("_", 1)[-1]) if data_str.startswith("adm_users_page_") else 0
+        ids = sorted(USERS.keys(), reverse=True)
+        per_page = 8
+        chunk = ids[page*per_page:(page+1)*per_page]
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for target in chunk:
+            info = USERS.get(target, {})
+            name = html.unescape(str(info.get("name", "Foydalanuvchi")))[:24]
+            status = "🚫" if target in BANNED_USERS else "🟢"
+            kb.add(types.InlineKeyboardButton(f"{status} {name} · {target}", callback_data=f"adm_user_{target}"))
+        nav=[]
+        if page > 0: nav.append(types.InlineKeyboardButton("⬅️ Oldingi", callback_data=f"adm_users_page_{page-1}"))
+        if (page+1)*per_page < len(ids): nav.append(types.InlineKeyboardButton("Keyingi ➡️", callback_data=f"adm_users_page_{page+1}"))
+        if nav: kb.row(*nav)
+        bot.send_message(ADMIN_ID, f"👥 <b>FOYDALANUVCHILAR</b>\nJami: {len(ids)}\nSahifa: {page+1}", reply_markup=kb)
+    elif data_str.startswith("adm_user_"):
+        target = int(data_str.replace("adm_user_", "", 1))
+        info = USERS.get(target)
+        if not info:
+            bot.answer_callback_query(call.id, "Foydalanuvchi topilmadi.", show_alert=True); return
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        if target in BANNED_USERS:
+            kb.add(types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"adm_useract_unban_{target}"))
+        else:
+            kb.add(types.InlineKeyboardButton("⛔ Bloklash", callback_data=f"adm_useract_ban_{target}"))
+        kb.add(types.InlineKeyboardButton("🎁 Bonus berish/qaytarish", callback_data=f"adm_useract_bonus_{target}"))
+        kb.add(types.InlineKeyboardButton("🛡️ Administrator qilish", callback_data=f"adm_useract_staff_{target}"))
+        bot.send_message(ADMIN_ID, f"👤 <b>{html.escape(str(info.get('name','Foydalanuvchi')))}</b>\nTelegram ID: <code>{target}</code>\nTangalar: {info.get('coins',0)}\nHolat: {'Bloklangan' if target in BANNED_USERS else 'Faol'}", reply_markup=kb)
+    elif data_str.startswith("adm_useract_"):
+        _, _, action, raw_id = data_str.split("_", 3)
+        target = int(raw_id)
+        if target not in USERS:
+            bot.answer_callback_query(call.id, "Foydalanuvchi topilmadi.", show_alert=True); return
+        if action == "ban":
+            if target == ADMIN_ID: bot.answer_callback_query(call.id, "GENERAL bloklanmaydi.", show_alert=True); return
+            BANNED_USERS.add(target); audit("user_ban", ADMIN_ID, target, "foydalanuvchilar ro‘yxatidan")
+            code = USER_ROOM.get(target)
+            if code and code in ROOMS: remove_room_player(code, target, "general_ban")
+            bot.answer_callback_query(call.id, "Foydalanuvchi bloklandi.")
+            bot.send_message(ADMIN_ID, f"⛔ {target} bloklandi.")
+        elif action == "unban":
+            BANNED_USERS.discard(target); audit("user_unban", ADMIN_ID, target, "foydalanuvchilar ro‘yxatidan")
+            bot.answer_callback_query(call.id, "Blokdan chiqarildi.")
+            bot.send_message(ADMIN_ID, f"🔓 {target} blokdan chiqarildi.")
+        elif action == "bonus":
+            msg = bot.send_message(ADMIN_ID, f"🎁 <code>{target}</code> uchun yuboring: <code>bonus_turi | miqdor | berish/qaytarish</code>\nMasalan: <code>coins | 300 | berish</code>")
+            bot.register_next_step_handler(msg, lambda m, tid=target: step_admin_bonus_selected(m, tid))
+        elif action == "staff":
+            msg = bot.send_message(ADMIN_ID, f"🛡️ <code>{target}</code> uchun ruxsatlarni vergul bilan yuboring: rooms_view,rooms_kick,stats_view,reports_view,user_ban,user_unban,broadcast")
+            bot.register_next_step_handler(msg, lambda m, tid=target: step_admin_staff_selected(m, tid))
+    elif data_str == "adm_market":
+        enabled = SETTINGS.get("market_enabled", True)
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton("⏸ Bozorni o‘chirish" if enabled else "▶️ Bozorni yoqish", callback_data="adm_market_toggle"))
+        for key, item in SHOP_ITEMS.items():
+            kb.add(types.InlineKeyboardButton(f"{item['title']} — {shop_price(key)} tanga", callback_data=f"adm_market_price_{key}"))
+        bot.send_message(ADMIN_ID, f"🛒 <b>BOZOR BOSHQARUVI</b>\nHolati: {'Yoqilgan' if enabled else 'O‘chirilgan'}\nNarxlarni tanlab o‘zgartiring:", reply_markup=kb)
+    elif data_str == "adm_market_toggle":
+        SETTINGS["market_enabled"] = not SETTINGS.get("market_enabled", True)
+        save_state()
+        bot.answer_callback_query(call.id, "Bozor holati o‘zgartirildi.")
+        bot.send_message(ADMIN_ID, "🛒 Bozor " + ("yoqildi." if SETTINGS["market_enabled"] else "o‘chirildi."))
+    elif data_str.startswith("adm_market_price_"):
+        key = data_str.replace("adm_market_price_", "", 1)
+        if key not in SHOP_ITEMS:
+            bot.answer_callback_query(call.id, "Buyum topilmadi.", show_alert=True); return
+        ADMIN_INPUT_STATE[ADMIN_ID] = "market_price:" + key
+        msg = bot.send_message(ADMIN_ID, f"{SHOP_ITEMS[key]['title']} uchun yangi narxni tanga hisobida yuboring (0 dan 1 000 000 gacha):")
+        bot.register_next_step_handler(msg, step_admin_market_price)
+    elif data_str == "adm_daily":
+        enabled = SETTINGS.get("daily_tasks_enabled", True)
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton("⏸ O‘chirish" if enabled else "▶️ Yoqish", callback_data="adm_daily_toggle"))
+        kb.add(types.InlineKeyboardButton("🎁 Mukofotni o‘zgartirish", callback_data="adm_daily_reward"))
+        kb.add(types.InlineKeyboardButton("🎯 Sinov talablarini o‘zgartirish", callback_data="adm_daily_goals"))
+        bot.send_message(ADMIN_ID, f"🎯 <b>KUNLIK SINOVLAR BOSHQARUVI</b>\nHolati: {'Yoqilgan' if enabled else 'O‘chirilgan'}\nMukofot: {SETTINGS.get('daily_task_reward_coins',10)} tanga\nTalablar: {SETTINGS.get('daily_task_goals', {'play':3,'reveal':8,'vote':5})}", reply_markup=kb)
+    elif data_str == "adm_daily_toggle":
+        SETTINGS["daily_tasks_enabled"] = not SETTINGS.get("daily_tasks_enabled", True)
+        save_state(); bot.answer_callback_query(call.id, "Kunlik topshiriq holati o‘zgardi.")
+        bot.send_message(ADMIN_ID, "Kunlik topshiriqlar " + ("yoqildi." if SETTINGS["daily_tasks_enabled"] else "o‘chirildi."))
+    elif data_str in {"adm_daily_reward", "adm_daily_goals"}:
+        state = "daily_reward" if data_str == "adm_daily_reward" else "daily_goals"
+        ADMIN_INPUT_STATE[ADMIN_ID] = state
+        prompt_text = "Yangi mukofot miqdorini tanga hisobida yuboring:" if state == "daily_reward" else "Uchta talabni vergul bilan yuboring: o‘yinlar soni, ochiladigan kartalar soni, ovozlar soni. Masalan: 3,8,5"
+        msg = bot.send_message(ADMIN_ID, prompt_text)
+        bot.register_next_step_handler(msg, step_admin_daily_config)
+    elif data_str == "adm_policy":
         kb = types.InlineKeyboardMarkup(row_width=1)
         for key in ["voting", "timer", "auto_timer", "last_word", "last_chance", "whisper", "round_event", "ai_bots", "chat", "wheel", "reroll", "protection", "mystery_box", "antimat"]:
             policy = feature_policy(key)
-            label = {"room_choice": "Xona tanlaydi", "forced_on": "Majburiy yoqilgan", "forced_off": "Majburiy o'chirilgan"}.get(policy, "Xona tanlaydi")
-            kb.add(types.InlineKeyboardButton(f"{key}: {label}", callback_data=f"adm_pol_{key}"))
-        bot.send_message(ADMIN_ID, "🌐 <b>GLOBAL FUNKSIYA RUXSATLARI</b>\nTugmani bosib holatni almashtiring: Xona tanlaydi → Majburiy yoqilgan → Majburiy o'chirilgan.", reply_markup=kb)
+            names = {"voting":"Ovoz berish", "timer":"Muhokama taymeri", "auto_timer":"Avto-taymer", "last_word":"So‘nggi so‘z", "last_chance":"So‘nggi imkoniyat", "whisper":"Yashirin maktub", "round_event":"Raund hodisasi", "ai_bots":"Aqlli botlar", "chat":"Xona suhbati", "wheel":"Omad barabani", "reroll":"Kartani almashtirish", "protection":"Himoya kartasi", "mystery_box":"Sirli quti", "antimat":"Haqoratdan himoya"}
+            label = {"room_choice": "Xona egasi tanlaydi", "forced_on": "Doim yoqilgan", "forced_off": "Doim o‘chirilgan"}.get(policy, "Xona egasi tanlaydi")
+            kb.add(types.InlineKeyboardButton(f"{names.get(key, key)}: {label}", callback_data=f"adm_pol_{key}"))
+        bot.send_message(ADMIN_ID, "🌐 <b>UMUMIY FUNKSIYA RUXSATLARI</b>\nTugmani bosib holatni almashtiring: Xona tanlaydi → Majburiy yoqilgan → Majburiy o'chirilgan.", reply_markup=kb)
     elif data_str.startswith("adm_pol_"):
         key = data_str.replace("adm_pol_", "", 1)
         allowed = {"voting", "timer", "auto_timer", "last_word", "last_chance", "whisper", "round_event", "ai_bots", "chat", "wheel", "reroll", "protection", "mystery_box", "antimat"}
@@ -2590,13 +2744,69 @@ def step_admin_staff_add(message):
         target = int(left.strip())
         allowed = {"rooms_view", "rooms_kick", "stats_view", "reports_view", "user_ban", "user_unban", "broadcast"}
         perms = {k.strip(): True for k in right.split(",") if k.strip() in allowed}
-        if target == ADMIN_ID:
-            raise ValueError("GENERAL ID'sini staff qilib tayinlab bo'lmaydi")
+        if target == ADMIN_ID: raise ValueError("GENERAL ID'sini xodim qilib tayinlab bo'lmaydi")
+        if target not in USERS: raise ValueError("Bu ID bot foydalanuvchilari ro‘yxatida yo‘q. Avval foydalanuvchini ro‘yxatdan tanlang.")
+        if not perms: raise ValueError("Kamida bitta to‘g‘ri ruxsat kiriting")
         ADMIN_PERMISSIONS[target] = perms
-        audit("staff_assign", ADMIN_ID, target, ",".join(perms))
-        bot.send_message(ADMIN_ID, f"✅ <code>{target}</code> administrator qilib tayinlandi. Ruxsatlar: {', '.join(perms) or 'yo‘q'}")
+        audit("staff_assign", ADMIN_ID, target, ",".join(perms)); save_state()
+        bot.send_message(ADMIN_ID, f"✅ <code>{target}</code> administrator qilib tayinlandi. Ruxsatlar: {', '.join(perms)}")
     except Exception as exc:
-        bot.send_message(ADMIN_ID, f"❌ Format xato. Qayta urinib ko'ring. ({html.escape(str(exc))})")
+        prompt = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}\nQayta yuboring: <code>ID | rooms_view,stats_view</code>")
+        bot.register_next_step_handler(prompt, step_admin_staff_add)
+
+def step_admin_staff_selected(message, target):
+    allowed = {"rooms_view", "rooms_kick", "stats_view", "reports_view", "user_ban", "user_unban", "broadcast"}
+    perms = {k.strip(): True for k in (message.text or "").split(",") if k.strip() in allowed}
+    if target == ADMIN_ID or not perms:
+        prompt = bot.send_message(ADMIN_ID, "❌ Ruxsatlar noto‘g‘ri. Qayta yuboring: rooms_view,stats_view")
+        bot.register_next_step_handler(prompt, lambda m, tid=target: step_admin_staff_selected(m, tid)); return
+    ADMIN_PERMISSIONS[target] = perms; audit("staff_assign", ADMIN_ID, target, ",".join(perms)); save_state()
+    bot.send_message(ADMIN_ID, f"✅ {target} xodim qilib tayinlandi: {', '.join(perms)}")
+
+def step_admin_bonus_selected(message, target):
+    try:
+        kind, amount, action = [x.strip() for x in (message.text or "").split("|")]
+        action = {"berish":"give", "qaytarish":"revoke"}.get(action.lower(), action.lower())
+        if target not in USERS: raise ValueError("Foydalanuvchi topilmadi")
+        parts = type("Input", (), {"text": f"{target} | {kind} | {amount} | {action}"})()
+        step_admin_bonus(parts)
+    except Exception as exc:
+        prompt = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Qayta yuboring: coins | 300 | berish")
+        bot.register_next_step_handler(prompt, lambda m, tid=target: step_admin_bonus_selected(m, tid))
+
+def step_admin_market_price(message):
+    state = ADMIN_INPUT_STATE.get(ADMIN_ID, "")
+    key = state.split(":", 1)[1] if state.startswith("market_price:") else ""
+    try:
+        value = int((message.text or "").strip())
+        if key not in SHOP_ITEMS or not 0 <= value <= 1000000:
+            raise ValueError("Narx 0 dan 1 000 000 gacha bo‘lishi kerak")
+        SETTINGS.setdefault("market_prices", {})[key] = value
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None)
+        save_state()
+        audit("market_price_change", ADMIN_ID, details=f"{key}={value}")
+        bot.send_message(ADMIN_ID, f"✅ {SHOP_ITEMS[key]['title']} yangi narxi: {value} tanga.")
+    except Exception as exc:
+        prompt = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Narxni qayta yuboring:")
+        bot.register_next_step_handler(prompt, step_admin_market_price)
+
+def step_admin_daily_config(message):
+    state = ADMIN_INPUT_STATE.get(ADMIN_ID)
+    try:
+        if state == "daily_reward":
+            value = int((message.text or "").strip())
+            if not 1 <= value <= 1000000: raise ValueError("Mukofot 1 dan 1 000 000 gacha bo‘lsin")
+            SETTINGS["daily_task_reward_coins"] = value
+        elif state == "daily_goals":
+            values = [int(x.strip()) for x in (message.text or "").split(",")]
+            if len(values) != 3 or any(x < 1 or x > 100 for x in values): raise ValueError("Uchta son kerak: masalan 2,4,2")
+            SETTINGS["daily_task_goals"] = dict(zip(("play", "reveal", "vote"), values))
+        else: return
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None); save_state()
+        bot.send_message(ADMIN_ID, "✅ Kunlik topshiriq sozlamalari saqlandi.")
+    except Exception as exc:
+        prompt = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Qayta kiriting:")
+        bot.register_next_step_handler(prompt, step_admin_daily_config)
 
 def step_admin_staff_remove(message):
     try:
