@@ -76,6 +76,11 @@ SETTINGS.setdefault("daily_tasks_enabled", True)
 SETTINGS.setdefault("daily_task_reward_coins", 10)
 SETTINGS.setdefault("daily_task_goals", {"play": 3, "reveal": 8, "vote": 5})
 SETTINGS.setdefault("market_enabled", True)
+SETTINGS.setdefault("rank_table", RANKS if "RANKS" in globals() else [])
+SETTINGS.setdefault("reward_first", 100)
+SETTINGS.setdefault("reward_other_winner", 60)
+SETTINGS.setdefault("reward_eliminated", 20)
+SETTINGS.setdefault("reward_voluntary_leave", 0)
 SETTINGS.setdefault("market_prices", {"wheel_spins": 100, "rerolls": 150, "protection": 200, "mystery_boxes": 250})
 REQUIRED_CHANNEL = ""       # Masalan: @bunker_uz
 
@@ -138,6 +143,11 @@ def _apply_state(data):
         SETTINGS["daily_task_goals"] = {"play": 3, "reveal": 8, "vote": 5}
     SETTINGS.setdefault("market_enabled", True)
     SETTINGS.setdefault("market_prices", {"wheel_spins": 100, "rerolls": 150, "protection": 200, "mystery_boxes": 250})
+    SETTINGS.setdefault("rank_table", [])
+    SETTINGS.setdefault("reward_first", 100)
+    SETTINGS.setdefault("reward_other_winner", 60)
+    SETTINGS.setdefault("reward_eliminated", 20)
+    SETTINGS.setdefault("reward_voluntary_leave", 0)
     SETTINGS.setdefault("protection", True)
     SETTINGS.setdefault("mystery_box", True)
     REQUIRED_CHANNEL = data.get("REQUIRED_CHANNEL", "")
@@ -257,7 +267,9 @@ def display_player_name(uid, name):
 
 def player_name_html(uid, name):
     clean = html.escape(display_player_name(uid, name))
-    return f"<b>{clean}</b> <code>👑 GENERAL</code>" if is_general(uid) else clean
+    if is_general(uid):
+        return f"<b>{clean}</b> <code>👑 GENERAL — SUPER ADMIN</code>"
+    return f"<b>{clean}</b> <code>🎖️ {html.escape(get_rank(USERS.get(uid, {}).get('wins', 0), uid))}</code>"
 
 def archive_room(code, room, reason="closed"):
     ROOM_HISTORY.append({
@@ -373,13 +385,27 @@ RANKS = [
     (140, "👑 Armiya generali")
 ]
 
+def active_ranks():
+    configured = SETTINGS.get("rank_table") or []
+    source = configured if configured else RANKS
+    cleaned = []
+    for item in source:
+        try:
+            req, title = int(item[0]), str(item[1]).strip()
+            if req >= 0 and title: cleaned.append((req, title[:60]))
+        except Exception: pass
+    cleaned.sort(key=lambda x: x[0])
+    return cleaned or RANKS
+
 def get_rank(wins, uid=None):
     if uid is not None and is_general(uid):
         return "👑 GENERAL — SUPER ADMIN"
-    current = RANKS[0][1]
-    for req, title in RANKS:
-        if wins >= req:
-            current = title
+    if uid is not None:
+        override = USERS.get(uid, {}).get("rank_override")
+        if override: return str(override)
+    current = active_ranks()[0][1]
+    for req, title in active_ranks():
+        if wins >= req: current = title
     return current
 
 # ==================== KARTALAR BAZASI (KLASSIK, O'ZBEKONA, KOSMIK) ====================
@@ -946,6 +972,9 @@ def ai_take_turn(code):
 def deal_cards(code):
     room = ROOMS[code]
     room["started"] = True
+    room["participants"] = [int(pid) for pid, pl in room.get("players", {}).items() if not pl.get("is_ai")]
+    room["voluntary_leavers"] = []
+    room["reward_paid"] = []
     room["history"] = []
     room["event_bonus"] = 0
     room["last_chance_candidate"] = None
@@ -1800,8 +1829,41 @@ def last_word_timer(code, name):
     if code in ROOMS:
         broadcast_room(code, f"🔇 <b>{name}</b> ning oxirgi so'z vaqti tugadi.")
 
+def pay_game_rewards(code, winners):
+    room = ROOMS.get(code)
+    if not room or room.get("rewards_distributed"):
+        return
+    winner_ids = [int(pid) for pid, pl in winners if not pl.get("is_ai")]
+    participants = [int(pid) for pid in room.get("participants", [])]
+    leavers = set(int(x) for x in room.get("voluntary_leavers", []))
+    paid = set(int(x) for x in room.get("reward_paid", []))
+    first_reward = max(0, int(SETTINGS.get("reward_first", 100)))
+    other_reward = max(0, int(SETTINGS.get("reward_other_winner", 60)))
+    eliminated_reward = max(0, int(SETTINGS.get("reward_eliminated", 20)))
+    for index, pid in enumerate(winner_ids):
+        if pid in paid: continue
+        amount = first_reward if index == 0 else other_reward
+        user = get_user(pid)
+        user["coins"] = int(user.get("coins", 0)) + amount
+        paid.add(pid)
+        try: bot.send_message(pid, f"🏆 O'yin mukofoti: <b>{amount} tanga</b>.")
+        except Exception: pass
+    winner_set = set(winner_ids)
+    for pid in participants:
+        if pid in winner_set or pid in leavers or pid in paid: continue
+        amount = eliminated_reward
+        user = get_user(pid)
+        user["coins"] = int(user.get("coins", 0)) + amount
+        paid.add(pid)
+        try: bot.send_message(pid, f"🎖️ O'yinda qatnashganingiz uchun mukofot: <b>{amount} tanga</b>.")
+        except Exception: pass
+    room["reward_paid"] = list(paid)
+    room["rewards_distributed"] = True
+    save_state()
+
 def end_game_winners(code, winners):
     room = ROOMS[code]
+    pay_game_rewards(code, winners)
     room["started"] = False
     stability = calculate_bunker_stability(room)
     names = ", ".join([p["name"] for _, p in winners])
@@ -2248,6 +2310,10 @@ def btn_leave_room(message):
         RANDOM_QUEUE.remove(uid)
     code = USER_ROOM.pop(uid, None)
     if code and code in ROOMS:
+        room_data = ROOMS[code]
+        if room_data.get("started"):
+            leavers = room_data.setdefault("voluntary_leavers", [])
+            if uid not in leavers: leavers.append(uid)
         p = ROOMS[code]["players"].pop(uid, None)
         humans_left = [pid for pid, pl in ROOMS[code]["players"].items() if not pl.get("is_ai")]
         if not humans_left:
@@ -2418,6 +2484,7 @@ def admin_panel_kb():
     kb.add(types.InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data="adm_unban"))
     kb.add(types.InlineKeyboardButton("👥 Foydalanuvchilar ro‘yxati", callback_data="adm_users"))
     kb.add(types.InlineKeyboardButton("🎯 Kunlik sinovlarni boshqarish", callback_data="adm_daily"))
+    kb.add(types.InlineKeyboardButton("🎖️ Unvonlar va darajalar", callback_data="adm_ranks"), types.InlineKeyboardButton("🪙 G‘alaba mukofotlari", callback_data="adm_rewards"))
     kb.add(types.InlineKeyboardButton("🛒 Bozorni boshqarish", callback_data="adm_market"))
     if REQUIRED_CHANNEL:
         kb.add(types.InlineKeyboardButton("🗑 O'rnatilgan kanalni bekor qilish", callback_data="adm_removechan"))
@@ -2490,6 +2557,33 @@ def cb_admin_actions(call):
         elif action == "staff":
             msg = bot.send_message(ADMIN_ID, f"🛡️ <code>{target}</code> uchun ruxsatlarni vergul bilan yuboring: rooms_view,rooms_kick,stats_view,reports_view,user_ban,user_unban,broadcast")
             bot.register_next_step_handler(msg, lambda m, tid=target: step_admin_staff_selected(m, tid))
+    elif data_str == "adm_ranks":
+        rows = active_ranks()
+        lines = ["🎖️ <b>HARBIY UNVONLAR</b>"]
+        for req, title in rows: lines.append(f"{req} g‘alaba — {html.escape(title)}")
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton("✏️ Unvonlar va g‘alaba chegaralarini tahrirlash", callback_data="adm_rank_edit"))
+        kb.add(types.InlineKeyboardButton("👤 O‘yinchiga unvon tayinlash", callback_data="adm_rank_user"))
+        bot.send_message(ADMIN_ID, "\n".join(lines) + "\n\nTahrirlashda har bir qatorni: <code>g‘alaba_soni | unvon_nomi</code> ko‘rinishida yuboring.", reply_markup=kb)
+    elif data_str == "adm_rank_edit":
+        ADMIN_INPUT_STATE[ADMIN_ID] = "rank_edit"
+        msg = bot.send_message(ADMIN_ID, "Barcha unvonlarni yangi tartibda yuboring, har qatorga bittadan:\n<code>0 | Oddiy askar\n1 | Kichik serjant\n3 | Serjant</code>\nEng kamida bitta qator, g‘alaba sonlari takrorlanmasin.")
+        bot.register_next_step_handler(msg, step_admin_rank_edit)
+    elif data_str == "adm_rank_user":
+        ADMIN_INPUT_STATE[ADMIN_ID] = "rank_user"
+        msg = bot.send_message(ADMIN_ID, "O‘yinchiga unvon tayinlash uchun yuboring:\n<code>TELEGRAM_ID | unvon nomi</code>\nMasalan: <code>123456789 | Armiya generali</code>")
+        bot.register_next_step_handler(msg, step_admin_rank_user)
+    elif data_str == "adm_rewards":
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        for key, label in [("reward_first", "🥇 1-o‘rin"), ("reward_other_winner", "🏆 Boshqa g‘oliblar"), ("reward_eliminated", "🎮 O‘yinda qatnashib yutqazganlar"), ("reward_voluntary_leave", "🚪 O‘z ixtiyori bilan chiqqanlar")]:
+            kb.add(types.InlineKeyboardButton(f"{label}: {SETTINGS.get(key, 0)} tanga", callback_data=f"adm_reward_set_{key}"))
+        bot.send_message(ADMIN_ID, "🪙 <b>O‘YIN MUKOFOTLARI</b>\nMukofotlar ustma-ust qo‘shilmaydi. O‘z ixtiyori bilan chiqish odatda 0 tanga.", reply_markup=kb)
+    elif data_str.startswith("adm_reward_set_"):
+        key = data_str.replace("adm_reward_set_", "", 1)
+        if key not in {"reward_first", "reward_other_winner", "reward_eliminated", "reward_voluntary_leave"}: return
+        ADMIN_INPUT_STATE[ADMIN_ID] = "reward:" + key
+        msg = bot.send_message(ADMIN_ID, "Yangi tanga miqdorini yuboring (0 dan 1 000 000 gacha):")
+        bot.register_next_step_handler(msg, step_admin_reward_config)
     elif data_str == "adm_market":
         enabled = SETTINGS.get("market_enabled", True)
         kb = types.InlineKeyboardMarkup(row_width=1)
@@ -2789,6 +2883,57 @@ def step_admin_market_price(message):
     except Exception as exc:
         prompt = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Narxni qayta yuboring:")
         bot.register_next_step_handler(prompt, step_admin_market_price)
+
+def step_admin_rank_edit(message):
+    try:
+        rows = []
+        for line in (message.text or "").splitlines():
+            if not line.strip(): continue
+            req, title = [x.strip() for x in line.split("|", 1)]
+            req = int(req)
+            if req < 0 or not title: raise ValueError("G‘alaba soni 0 dan kam bo‘lmasin, unvon bo‘sh bo‘lmasin")
+            rows.append((req, title[:60]))
+        if not rows or len({r[0] for r in rows}) != len(rows): raise ValueError("Qatorlar bo‘sh yoki g‘alaba sonlari takrorlangan")
+        rows.sort(key=lambda x: x[0])
+        SETTINGS["rank_table"] = rows
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None); save_state(); audit("rank_table_edit", ADMIN_ID, details=str(rows))
+        bot.send_message(ADMIN_ID, "✅ Unvonlar va g‘alaba chegaralari saqlandi.")
+    except Exception as exc:
+        msg = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Qayta yuboring: g‘alaba | unvon")
+        bot.register_next_step_handler(msg, step_admin_rank_edit)
+
+def step_admin_rank_user(message):
+    try:
+        target, title = [x.strip() for x in (message.text or "").split("|", 1)]
+        target = int(target)
+        if target == ADMIN_ID or target not in USERS or not title: raise ValueError("Foydalanuvchi topilmadi yoki unvon noto‘g‘ri")
+        if title.lower() in {"avtomatik", "auto", "default"}:
+            USERS[target].pop("rank_override", None)
+            result_title = get_rank(USERS[target].get("wins", 0), target)
+            audit("rank_manual_reset", ADMIN_ID, target, "avtomatik")
+        else:
+            USERS[target]["rank_override"] = title[:60]
+            result_title = title[:60]
+            audit("rank_manual", ADMIN_ID, target, result_title)
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None); save_state()
+        bot.send_message(ADMIN_ID, f"✅ <code>{target}</code> uchun unvon: {html.escape(result_title)}")
+    except Exception as exc:
+        msg = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Qayta yuboring: ID | unvon nomi")
+        bot.register_next_step_handler(msg, step_admin_rank_user)
+
+def step_admin_reward_config(message):
+    state = ADMIN_INPUT_STATE.get(ADMIN_ID, "")
+    key = state.split(":", 1)[1] if state.startswith("reward:") else ""
+    try:
+        value = int((message.text or "").strip())
+        if key not in {"reward_first", "reward_other_winner", "reward_eliminated", "reward_voluntary_leave"} or not 0 <= value <= 1000000:
+            raise ValueError("Miqdor 0 dan 1 000 000 gacha bo‘lishi kerak")
+        SETTINGS[key] = value
+        ADMIN_INPUT_STATE.pop(ADMIN_ID, None); save_state(); audit("reward_config", ADMIN_ID, details=f"{key}={value}")
+        bot.send_message(ADMIN_ID, f"✅ Mukofot sozlamasi saqlandi: {value} tanga.")
+    except Exception as exc:
+        msg = bot.send_message(ADMIN_ID, f"❌ {html.escape(str(exc))}. Qayta yuboring:")
+        bot.register_next_step_handler(msg, step_admin_reward_config)
 
 def step_admin_daily_config(message):
     state = ADMIN_INPUT_STATE.get(ADMIN_ID)
